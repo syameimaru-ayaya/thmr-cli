@@ -32,8 +32,8 @@
 - 🛡️ **严格的安全防呆与最小权限原则**
   - **严禁以 root 身份直接执行**：彻底杜绝高权限拉流播放的安全隐患，同时规避 VLC 官方二进制文件对 root 用户启动的硬编码限制。
   - **按需局部特权提升**：全流程使用普通用户执行。仅在系统缺少依赖时，才通过 `sudo` 临时提权调用系统包管理器进行安装，并在完成后立即释放权限。若依赖已满足，绝不触碰任何管理员权限。
-- 🌐 **双线路节点与网络协议自选**
-  - **双源路由**：支持「国内节点 (`radio.zyghit.cn`)」与「国际优质节点 (`radio.yunmoan.cn`)」一键切换。
+- 🌐 **多线路节点与网络协议自选**
+  - **多源路由**：支持「国内节点 (`radio.zyghit.cn`)」、「国际优质节点 (`radio.yunmoan.cn`)」与「阿里 ESA 节点 (`esa.radio.yunmoan.cn`)」一键切换。
   - **协议控制**：支持「强制 IPv4 (`-4`)」、「强制 IPv6 (`-6`)」以及「系统双栈自适应」模式，轻松应对各类复杂网络与教育网/校园网环境。
 - 🔄 **高可用防断流与管道隔离机制**
   - **FIFO 读写端锁定**：通过命名管道 (`mkfifo`) 与文件描述符持久化技术 (`exec 3<>`)，彻底隔离拉流端与播放端，屏蔽切歌与网络抖动产生的 EOF 信号，避免 VLC 因单曲播放结束或短暂丢包而自动退出。
@@ -130,6 +130,7 @@ chmod +x thmr-cli-macos.sh
 2. **选择音频源线路**：
    - `1`: 国内音频源 (`radio.zyghit.cn`) [低延迟，国内网络推荐]
    - `2`: 国际音频源 (`radio.yunmoan.cn`) [海外节点]
+   - `3`: 阿里 ESA 节点 (`esa.radio.yunmoan.cn`) [阿里云 ESA 加速]
    - *（直接回车默认选择 `1`）*
 3. **选择音频码率档案**：
    - 按所选频道服务端返回的可用码率动态列表（按码率从高到低排序，通常包含 `320k`、`128k`、`96k` 等；无数据时回退默认档位）
@@ -191,7 +192,7 @@ flowchart TD
     end
 
     subgraph Streaming ["网络拉流守护"]
-        NET["THMR 音乐电台 (国内/国际节点)"] -->|curl HTTP Stream| FETCHER["curl 守护进程 (支持断流重连)"]
+        NET["THMR 音乐电台 (多线路节点)"] -->|curl HTTP Stream| FETCHER["curl 守护进程 (支持断流重连)"]
         FETCHER -->|写入音频流| FD["FD 3 持久写端 (屏蔽 EOF)"]
         FD --> FIFO["命名管道: /tmp/radio_stream_{UID}.fifo"]
     end
@@ -254,8 +255,8 @@ Crafted for Linux terminal lovers, developers, headless workstations, and minima
 - 🛡️ **Strict Security & Principle of Least Privilege**
   - **Root Execution Guard**: Strictly forbids running as `root` to prevent privilege escalation risks and comply with VLC's built-in root restriction (`VLC is not supposed to be run as root`).
   - **On-Demand Granular Privilege Escalation**: Runs completely under an unprivileged user. Only invokes `sudo` when system packages are missing to install required dependencies, immediately relinquishing elevated privileges afterwards.
-- 🌐 **Dual Nodes & Network Protocol Flexibility**
-  - **Dual Streaming Routes**: Toggle between the Domestic Node (`radio.zyghit.cn`) and the International Node (`radio.yunmoan.cn`).
+- 🌐 **Multi-Node Routing & Network Protocol Flexibility**
+  - **Multi-Node Streaming Routes**: Toggle between the Domestic Node (`radio.zyghit.cn`), International Node (`radio.yunmoan.cn`), and Alibaba ESA Node (`esa.radio.yunmoan.cn`).
   - **IP Protocol Control**: Support for Force IPv4 (`-4`), Force IPv6 (`-6`), or Automatic Dual-Stack resolution.
 - 🔄 **Continuous Streaming & FIFO Isolation**
   - **EOF-Shielded Named Pipe**: Utilizes named pipes (`mkfifo`) paired with persistent descriptor locking (`exec 3<>`), preventing VLC from quitting due to EOF events during song transitions or transient network hiccups.
@@ -344,6 +345,7 @@ When prompted upon startup:
 2. **Select Streaming Source**:
    - `1`: Domestic Server (`radio.zyghit.cn`) [Recommended for Mainland China]
    - `2`: International Server (`radio.yunmoan.cn`) [Global node]
+   - `3`: Alibaba ESA Node (`esa.radio.yunmoan.cn`) [Alibaba Cloud ESA acceleration]
    - *(Press Enter to select `1` by default)*
 3. **Select Audio Bitrate Profile**:
    - Dynamically lists enabled bitrate profiles for the chosen station sorted from highest to lowest (typically `320k`, `128k`, `96k`, etc.; falls back to default profiles when unavailable)
@@ -456,7 +458,7 @@ No. By reserving a read/write descriptor (`exec 3<> "$FIFO_PATH"`), the FIFO pip
 ### 🤝 Upstream Project & Credits
 
 - Upstream Web & App project: **[THMR (Touhou Music Radio)](https://github.com/Yunmoan/thmr-app)** by [@Yunmoan](https://github.com/Yunmoan)
-- Radio stream backends: [thmr.yunmoan.cn](https://thmr.yunmoan.cn) / [radio.zyghit.cn](https://radio.zyghit.cn)
+- Radio stream backends: [thmr.yunmoan.cn](https://thmr.yunmoan.cn) / [radio.zyghit.cn](https://radio.zyghit.cn) / [radio.yunmoan.cn](https://radio.yunmoan.cn) / [esa.radio.yunmoan.cn](https://esa.radio.yunmoan.cn)
 - Touhou Project is created by **Team Shanghai Alice (ZUN)**. All music rights belong to the respective original circles and creators.
 
 ---

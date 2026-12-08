@@ -28,8 +28,8 @@ Crafted for Linux terminal lovers, developers, headless workstations, and minima
 - 🛡️ **Strict Security & Principle of Least Privilege**
   - **Root Execution Guard**: Strictly forbids running as `root` to prevent privilege escalation risks and comply with VLC's built-in root restriction (`VLC is not supposed to be run as root`).
   - **On-Demand Granular Privilege Escalation**: Runs completely under an unprivileged user. Only invokes `sudo` when system packages are missing to install required dependencies, immediately relinquishing elevated privileges afterwards. If dependencies are already installed, `sudo` is never touched.
-- 🌐 **Dual Nodes & Network Protocol Flexibility**
-  - **Dual Streaming Routes**: Toggle between the Domestic Node (`radio.zyghit.cn`) and the International Node (`radio.yunmoan.cn`).
+- 🌐 **Multi-Node Routing & Network Protocol Flexibility**
+  - **Multi-Node Streaming Routes**: Toggle between the Domestic Node (`radio.zyghit.cn`), International Node (`radio.yunmoan.cn`), and Alibaba ESA Node (`esa.radio.yunmoan.cn`).
   - **IP Protocol Control**: Support for Force IPv4 (`-4`), Force IPv6 (`-6`), or Automatic Dual-Stack resolution.
 - 🔄 **Continuous Streaming & FIFO Isolation**
   - **EOF-Shielded Named Pipe**: Utilizes named pipes (`mkfifo`) paired with persistent descriptor locking (`exec 3<>`), preventing VLC from quitting due to EOF events during song transitions or transient network hiccups.
@@ -126,6 +126,7 @@ When prompted upon startup:
 2. **Select Streaming Route**:
    - `1`: Domestic Server (`radio.zyghit.cn`) [Recommended for Mainland China]
    - `2`: International Server (`radio.yunmoan.cn`) [Global node]
+   - `3`: Alibaba ESA Node (`esa.radio.yunmoan.cn`) [Alibaba Cloud ESA acceleration]
    - *(Press Enter to select `1` by default)*
 3. **Select Audio Bitrate Profile**:
    - Dynamically lists enabled bitrate profiles for the chosen station sorted from highest to lowest (typically `320k`, `128k`, `96k`, etc.; falls back to default profiles when unavailable)
@@ -238,7 +239,7 @@ No. By reserving a read/write descriptor (`exec 3<> "$FIFO_PATH"`), the FIFO pip
 ### 🤝 Upstream Project & Credits
 
 - Upstream Web & App project: **[THMR (Touhou Music Radio)](https://github.com/Yunmoan/thmr-app)** by [@Yunmoan](https://github.com/Yunmoan)
-- Radio stream backends: [thmr.yunmoan.cn](https://thmr.yunmoan.cn) / [radio.zyghit.cn](https://radio.zyghit.cn)
+- Radio stream backends: [thmr.yunmoan.cn](https://thmr.yunmoan.cn) / [radio.zyghit.cn](https://radio.zyghit.cn) / [radio.yunmoan.cn](https://radio.yunmoan.cn) / [esa.radio.yunmoan.cn](https://esa.radio.yunmoan.cn)
 - Touhou Project is created by **Team Shanghai Alice (ZUN)**. All music rights belong to the respective original circles and creators.
 
 ---

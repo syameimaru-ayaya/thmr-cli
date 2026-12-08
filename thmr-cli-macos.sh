@@ -49,11 +49,11 @@ ACCOUNT_API_BASE="https://thmr.yunmoan.cn"
 API_CHANNELS_URL="${ACCOUNT_API_BASE}/api/channels"
 API_STATIONS_URL="${API_BASE}/api/stations"
 API_ANNOUNCEMENTS_URL="${ACCOUNT_API_BASE}/api/announcements"
-PLAYER_VERSION="1.2.1"
+PLAYER_VERSION="1.2.2"
 CACHE_DIR="$HOME/.cache/thmr-cli"
 SWIFT_BIN="$CACHE_DIR/thmr-player-macos-v${PLAYER_VERSION}"
-CTRL_SOCK="/tmp/thmr_ctrl_${UID}.sock"
-FIFO_PATH="/tmp/thmr_stream_${UID}.fifo"
+CTRL_SOCK="/tmp/thmr_ctrl_${UID}_$$.sock"
+FIFO_PATH="/tmp/thmr_stream_${UID}_$$.fifo"
 LOG_FILE=$(mktemp /tmp/thmr_radio_log.XXXXXX)
 STATUS_FILE=$(mktemp /tmp/thmr_status.XXXXXX)
 STATUS_RAW=$(mktemp /tmp/thmr_raw.XXXXXX)
@@ -218,6 +218,7 @@ final class RadioPlayer {
     private var failCount = 0
     private var lastPlayTimestamp: Date = Date()
     private var isReconnecting = false
+    private var isUserPaused = false
     
     init(url: URL, socketPath: String, initialVolume: Float = 0.3) {
         self.streamUrl = url
@@ -239,7 +240,7 @@ final class RadioPlayer {
     }
     
     private func triggerReconnect() {
-        guard isRunning && !isReconnecting else { return }
+        guard isRunning && !isReconnecting && !isUserPaused else { return }
         isReconnecting = true
         
         let now = Date().timeIntervalSince(lastPlayTimestamp)
@@ -258,11 +259,12 @@ final class RadioPlayer {
         
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self, self.isRunning else { return }
+            self.isReconnecting = false
+            guard !self.isUserPaused else { return }
             self.logTerminal("\u{001B}[1;34m[\(Date().formattedTime())] 正在重新连接音频流...\u{001B}[0m")
             let newItem = AVPlayerItem(url: self.streamUrl)
             self.player.replaceCurrentItem(with: newItem)
             self.player.play()
-            self.isReconnecting = false
         }
     }
     
@@ -272,7 +274,7 @@ final class RadioPlayer {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self = self, self.isRunning else { return }
+            guard let self = self, self.isRunning, !self.isUserPaused else { return }
             self.player.play()
         }
         
@@ -291,7 +293,7 @@ final class RadioPlayer {
         
         Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self = self, self.isRunning else { return }
-            if self.player.timeControlStatus == .playing {
+            if self.isUserPaused || self.player.timeControlStatus == .playing {
                 self.lastPlayTimestamp = Date()
             } else if let item = self.player.currentItem, item.status == .failed {
                 self.triggerReconnect()
@@ -385,21 +387,25 @@ final class RadioPlayer {
                 self.player.isMuted.toggle()
                 response = self.player.isMuted ? "MUTED\n" : "UNMUTED\n"
             case "pause":
+                self.isUserPaused = true
                 self.player.pause()
                 response = "PAUSED\n"
             case "resume":
+                self.isUserPaused = false
                 self.player.play()
                 response = "PLAYING\n"
             case "toggle":
-                if self.player.timeControlStatus == .playing {
+                if !self.isUserPaused && self.player.timeControlStatus != .paused {
+                    self.isUserPaused = true
                     self.player.pause()
                     response = "PAUSED\n"
                 } else {
+                    self.isUserPaused = false
                     self.player.play()
                     response = "PLAYING\n"
                 }
             case "status":
-                let st = self.player.timeControlStatus == .playing ? "PLAYING" : "PAUSED"
+                let st = (self.isUserPaused || self.player.timeControlStatus == .paused) ? "PAUSED" : "PLAYING"
                 response = "\(st) \(Int(round(self.player.volume * 100)))\n"
             case "quit":
                 self.isRunning = false
@@ -424,6 +430,7 @@ guard CommandLine.arguments.count > 2,
     exit(1)
 }
 
+signal(SIGPIPE, SIG_IGN)
 let initVol: Float = (CommandLine.arguments.count > 3 ? Float(CommandLine.arguments[3]) : nil) ?? 0.3
 let player = RadioPlayer(url: url, socketPath: CommandLine.arguments[2], initialVolume: initVol)
 player.start()
@@ -447,7 +454,7 @@ cleanup() {
     local rc="${1:-$?}"
     [[ "$CLEANED_UP" -eq 1 ]] && exit "$rc"
     CLEANED_UP=1
-    trap - INT TERM EXIT
+    trap - INT TERM HUP EXIT
 
     # 若未进入播放流程（如 --help 或参数验证退出），静默清理后退出
     if [[ -z "$PLAYER_PID" && -z "$CURL_PID" && ! -S "$CTRL_SOCK" ]]; then
@@ -473,7 +480,7 @@ cleanup() {
     if [[ -n "$PLAYER_PID" ]] && kill -0 "$PLAYER_PID" 2>/dev/null; then
         # 尝试温和退出
         if [[ -S "$CTRL_SOCK" ]]; then
-            echo "quit" | nc -U "$CTRL_SOCK" >/dev/null 2>&1
+            printf 'quit\n' | nc -w 1 -U "$CTRL_SOCK" >/dev/null 2>&1
             sleep 0.1
         fi
         kill -9 "$PLAYER_PID" 2>/dev/null
@@ -491,7 +498,7 @@ cleanup() {
     echo -e "\033[1;32m[$(date '+%H:%M:%S')] 进程与套接字已全部清理完毕，安全退出。\033[0m"
     exit "$rc"
 }
-trap 'cleanup 0' INT TERM
+trap 'cleanup 0' INT TERM HUP
 trap 'cleanup $?' EXIT
 
 # 执行引擎探测
@@ -499,9 +506,9 @@ detect_engine
 
 # ----------------- 4. 启动前交互式配置 (动态频道、音频源、动态码率 & IP协议) -----------------
 if [[ "$1" == "-h" || "$1" == "--help" ]]; then
-    echo "用法: $0 [频道序号或ID] [音频源 1/2] [码率序号或ID] [网络协议 1/2/3]"
+    echo "用法: $0 [频道序号或ID] [音频源 1/2/3] [码率序号或ID] [网络协议 1/2/3]"
     echo "  频道:   启动时自动从服务端拉取最新启用频道 (支持传序号 1..N 或频道 ID 如 touhou)"
-    echo "  音频源: 1 = 国内音频源 (默认), 2 = 国际音频源"
+    echo "  音频源: 1 = 国内音频源 (默认), 2 = 国际音频源, 3 = 阿里 ESA 节点"
     echo "  码率:   按所选频道可用码率动态列表 (默认 1 = 最高音质，通常 1=320k, 2=128k, 3=96k)"
     echo "  协议:   1 = 强制 IPv4, 2 = 强制 IPv6, 3 = 自动双栈 (默认)"
     echo "示例:"
@@ -530,6 +537,29 @@ read_prompt() {
     fi
 
     printf -v "$var_name" '%s' "$input_val"
+}
+
+read_key() {
+    local timeout_sec="$1"
+    local var_name="$2"
+    local pressed=""
+
+    if [ -t 0 ]; then
+        if IFS= read -r -s -n 1 -t "$timeout_sec" pressed; then
+            printf -v "$var_name" '%s' "$pressed"
+            return 0
+        fi
+    elif [ -r /dev/tty ]; then
+        if IFS= read -r -s -n 1 -t "$timeout_sec" pressed < /dev/tty; then
+            printf -v "$var_name" '%s' "$pressed"
+            return 0
+        fi
+    else
+        sleep "$timeout_sec"
+    fi
+
+    printf -v "$var_name" '%s' ""
+    return 1
 }
 
 parse_channels_and_stations() {
@@ -926,15 +956,20 @@ if [[ -z "$SOURCE_CHOICE" ]]; then
     echo "步骤 2/4：请选择音频源线路："
     echo "  1) 国内音频源 (radio.zyghit.cn) [低延迟，国内推荐]"
     echo "  2) 国际音频源 (radio.yunmoan.cn) [海外优质节点]"
+    echo "  3) 阿里 ESA 节点 (esa.radio.yunmoan.cn) [阿里云 ESA 加速]"
     echo "--------------------------------------------------"
 
-    read_prompt "请输入选项 [1/2，直接回车默认选 1]: " SOURCE_CHOICE 1
+    read_prompt "请输入选项 [1/2/3，直接回车默认选 1]: " SOURCE_CHOICE 1
 fi
 
 case "$SOURCE_CHOICE" in
-    2)
+    2|yunmoan|radio.yunmoan.cn)
         SOURCE_HOST="https://radio.yunmoan.cn"
         SOURCE_NAME="国际音频源 (yunmoan.cn)"
+        ;;
+    3|esa|ESA|esa.radio.yunmoan.cn)
+        SOURCE_HOST="https://esa.radio.yunmoan.cn"
+        SOURCE_NAME="阿里 ESA 节点 (esa.radio.yunmoan.cn)"
         ;;
     *)
         SOURCE_HOST="https://radio.zyghit.cn"
@@ -1053,7 +1088,23 @@ rm -f "$CTRL_SOCK" "$FIFO_PATH"
 
 send_cmd() {
     local cmd="$1"
-    echo "$cmd" | nc -U "$CTRL_SOCK" 2>/dev/null
+    if [[ "$PLAYER_BACKEND" == "vlc" ]]; then
+        printf '%s\nlogout\n' "$cmd" | nc -w 1 -U "$CTRL_SOCK" 2>/dev/null
+    else
+        printf '%s\n' "$cmd" | nc -w 1 -U "$CTRL_SOCK" 2>/dev/null
+    fi
+}
+
+send_vlc_and_get_vol() {
+    local cmd="$1"
+    local out
+    out=$(printf '%s\nstatus\nlogout\n' "$cmd" | nc -w 1 -U "$CTRL_SOCK" 2>/dev/null)
+    if [[ "$out" =~ audio\ volume:\ ([0-9]+) ]]; then
+        local raw_vol="${BASH_REMATCH[1]}"
+        echo $(( (raw_vol * 100 + 128) / 256 ))
+        return 0
+    fi
+    return 1
 }
 
 format_time() {
@@ -1064,7 +1115,10 @@ format_time() {
 render_vol_bar() {
     local vol=$1
     local width=15
-    local filled=$((vol * width / 100))
+    local bar_pct=$vol
+    [[ $bar_pct -gt 100 ]] && bar_pct=100
+    [[ $bar_pct -lt 0 ]] && bar_pct=0
+    local filled=$((bar_pct * width / 100))
     local empty=$((width - filled))
     local bar=""
     for ((j = 0; j < filled; j++)); do bar+="█"; done
@@ -1299,13 +1353,7 @@ show_history() {
     echo -e "\033[0;37m按任意键返回主界面 (或等待 5 秒自动返回)...\033[0m"
 
     local dummy=""
-    if [ -t 0 ]; then
-        read -r -s -n 1 -t 5 dummy
-    elif [ -r /dev/tty ]; then
-        read -r -s -n 1 -t 5 dummy < /dev/tty
-    else
-        sleep 5
-    fi
+    read_key 5 dummy
 
     render_main_header
 }
@@ -1316,7 +1364,7 @@ if [[ "$PLAYER_BACKEND" == "native" ]]; then
     echo -ne "\r\033[K\033[1;34m[$(date '+%H:%M:%S')] 正在通过原生 AVPlayer 连接音频流...\033[0m"
 
     init_vol_float=$(awk "BEGIN {printf \"%.2f\", $INIT_VOL / 100}")
-    "$SWIFT_BIN" "$STREAM_URL" "$CTRL_SOCK" "$init_vol_float" >"$LOG_FILE" 2>&1 &
+    "$SWIFT_BIN" "$STREAM_URL" "$CTRL_SOCK" "$init_vol_float" </dev/null >"$LOG_FILE" 2>&1 &
     PLAYER_PID=$!
 
 else
@@ -1349,7 +1397,7 @@ else
             echo -e "\r\033[K\033[1;34m[$(date '+%H:%M:%S')] 正在重新连接音频流...\033[0m" >&2
         done
     }
-    curl_fetcher &
+    curl_fetcher </dev/null &
     CURL_PID=$!
 
     # 注意：macOS 下必须去除 Linux 专属的 --no-one-instance 参数
@@ -1359,7 +1407,7 @@ else
          --rc-fake-tty \
          --no-video \
          --meta-title "THMR 东方音乐电台" \
-         "$FIFO_PATH" >/dev/null 2>&1 &
+         "$FIFO_PATH" </dev/null >/dev/null 2>&1 &
     PLAYER_PID=$!
 fi
 
@@ -1422,6 +1470,7 @@ STATUS_FETCHER_PID=$!
 SHOW_VOL_UNTIL=0
 IS_PAUSED=0
 IS_MUTED=0
+VLC_SAVED_VOL=$(( (INIT_VOL * 256 + 50) / 100 ))
 
 while true; do
     # 检查播放进程存活
@@ -1438,16 +1487,8 @@ while true; do
 
     got_key=0
     key=""
-    if [ -t 0 ]; then
-        if read -r -s -n 1 -t 1 key; then
-            got_key=1
-        fi
-    elif [ -r /dev/tty ]; then
-        if read -r -s -n 1 -t 1 key < /dev/tty; then
-            got_key=1
-        fi
-    else
-        sleep 1
+    if read_key 1 key; then
+        got_key=1
     fi
 
     if [[ $got_key -eq 1 ]]; then
@@ -1458,8 +1499,12 @@ while true; do
                     vol=$(echo "$resp" | awk '{print $2}')
                     [[ -n "$vol" ]] && render_vol_bar "$vol"
                 else
-                    send_cmd "volup 2"
-                    echo -ne "\r\033[K\033[1;36m[$(date '+%H:%M:%S')] 音量 +2\033[0m"
+                    IS_MUTED=0
+                    if vol_pct=$(send_vlc_and_get_vol "volup 2"); then
+                        render_vol_bar "$vol_pct"
+                    else
+                        echo -ne "\r\033[K\033[1;36m[$(date '+%H:%M:%S')] 音量 +2\033[0m"
+                    fi
                 fi
                 SHOW_VOL_UNTIL=$(( $(date +%s) + 2 ))
                 ;;
@@ -1469,38 +1514,69 @@ while true; do
                     vol=$(echo "$resp" | awk '{print $2}')
                     [[ -n "$vol" ]] && render_vol_bar "$vol"
                 else
-                    send_cmd "voldown 2"
-                    echo -ne "\r\033[K\033[1;36m[$(date '+%H:%M:%S')] 音量 -2\033[0m"
+                    IS_MUTED=0
+                    if vol_pct=$(send_vlc_and_get_vol "voldown 2"); then
+                        render_vol_bar "$vol_pct"
+                    else
+                        echo -ne "\r\033[K\033[1;36m[$(date '+%H:%M:%S')] 音量 -2\033[0m"
+                    fi
                 fi
                 SHOW_VOL_UNTIL=$(( $(date +%s) + 2 ))
                 ;;
             " "|p|P)
                 if [[ "$PLAYER_BACKEND" == "native" ]]; then
                     resp=$(send_cmd "toggle")
-                    if [[ "$resp" == *"PAUSED"* ]]; then
-                        IS_PAUSED=1
-                        echo -ne "\r\033[K\033[1;33m[$(date '+%H:%M:%S')] ⏸ 播放已暂停 (按 Space 或 P 恢复)\033[0m"
-                    else
-                        IS_PAUSED=0
-                    fi
+                    case "$resp" in
+                        PAUSED*)
+                            IS_PAUSED=1
+                            echo -ne "\r\033[K\033[1;33m[$(date '+%H:%M:%S')] ⏸ 播放已暂停 (按 Space 或 P 恢复)\033[0m"
+                            ;;
+                        PLAYING*)
+                            IS_PAUSED=0
+                            echo -ne "\r\033[K\033[1;32m[$(date '+%H:%M:%S')] ▶️ 已恢复播放\033[0m"
+                            SHOW_VOL_UNTIL=$(( $(date +%s) + 1 ))
+                            ;;
+                    esac
                 else
-                    send_cmd "pause"
+                    send_cmd "pause" >/dev/null
                     if [[ $IS_PAUSED -eq 0 ]]; then
                         IS_PAUSED=1
                         echo -ne "\r\033[K\033[1;33m[$(date '+%H:%M:%S')] ⏸ 播放已暂停 (按 Space 或 P 恢复)\033[0m"
                     else
                         IS_PAUSED=0
+                        echo -ne "\r\033[K\033[1;32m[$(date '+%H:%M:%S')] ▶️ 已恢复播放\033[0m"
+                        SHOW_VOL_UNTIL=$(( $(date +%s) + 1 ))
                     fi
                 fi
                 ;;
             m|M)
                 if [[ "$PLAYER_BACKEND" == "native" ]]; then
                     resp=$(send_cmd "mute")
-                    if [[ "$resp" == *"MUTED"* ]]; then
+                    case "$resp" in
+                        UNMUTED*)
+                            IS_MUTED=0
+                            echo -ne "\r\033[K\033[1;32m[$(date '+%H:%M:%S')] 🔊 已取消静音\033[0m"
+                            SHOW_VOL_UNTIL=$(( $(date +%s) + 1 ))
+                            ;;
+                        MUTED*)
+                            IS_MUTED=1
+                            echo -ne "\r\033[K\033[1;31m[$(date '+%H:%M:%S')] 🔇 已静音 (按 M 恢复)\033[0m"
+                            ;;
+                    esac
+                else
+                    if [[ $IS_MUTED -eq 0 ]]; then
+                        st_out=$(send_cmd "status")
+                        if [[ "$st_out" =~ audio\ volume:\ ([0-9]+) ]] && [[ "${BASH_REMATCH[1]}" -gt 0 ]]; then
+                            VLC_SAVED_VOL="${BASH_REMATCH[1]}"
+                        fi
+                        send_cmd "volume 0" >/dev/null
                         IS_MUTED=1
                         echo -ne "\r\033[K\033[1;31m[$(date '+%H:%M:%S')] 🔇 已静音 (按 M 恢复)\033[0m"
                     else
+                        send_cmd "volume ${VLC_SAVED_VOL:-77}" >/dev/null
                         IS_MUTED=0
+                        echo -ne "\r\033[K\033[1;32m[$(date '+%H:%M:%S')] 🔊 已取消静音\033[0m"
+                        SHOW_VOL_UNTIL=$(( $(date +%s) + 1 ))
                     fi
                 fi
                 ;;
@@ -1517,38 +1593,43 @@ while true; do
         esac
     fi
 
-    # 实时刷新曲目元数据与进度条 (当未在调节音量时)
+    # 后台同步当前曲目元数据与本次收听历史（即使处于暂停/静音/调音量状态也持续更新）
     now_epoch=$(date +%s)
+    cur_artist="" cur_title="" cur_started_ms=0 cur_dur=0 cur_listeners=0 prev_artist="" prev_title=""
+    if [[ -f "$STATUS_FILE" && -s "$STATUS_FILE" ]]; then
+        IFS=$'\t' read -r cur_artist cur_title cur_started_ms cur_dur cur_listeners prev_artist prev_title < "$STATUS_FILE"
+        if [[ -n "$cur_title" && "$cur_title" != "未知曲目" ]]; then
+            CUR_ARTIST="$cur_artist"
+            CUR_TITLE="$cur_title"
+            if [[ -n "$prev_title" ]]; then
+                if [[ -n "$prev_artist" ]]; then
+                    PREV_TRACK="${prev_artist} - ${prev_title}"
+                else
+                    PREV_TRACK="${prev_title}"
+                fi
+            fi
+            if [[ "$cur_title" != "$LAST_SEEN_TITLE" ]]; then
+                LAST_SEEN_TITLE="$cur_title"
+                SESSION_HISTORY+=("[$(date '+%H:%M')] ${cur_artist} - ${cur_title}")
+                if [[ ${#SESSION_HISTORY[@]} -gt 10 ]]; then
+                    SESSION_HISTORY=("${SESSION_HISTORY[@]:1}")
+                fi
+            fi
+        fi
+    fi
+
+    # 实时刷新底部状态行（调音量提示期间不覆盖）
     if [[ $now_epoch -ge $SHOW_VOL_UNTIL ]]; then
         if [[ $IS_PAUSED -eq 1 ]]; then
             echo -ne "\r\033[K\033[1;33m[$(date '+%H:%M:%S')] ⏸ 播放已暂停 (按 Space 或 P 恢复)\033[0m"
         elif [[ $IS_MUTED -eq 1 ]]; then
             echo -ne "\r\033[K\033[1;31m[$(date '+%H:%M:%S')] 🔇 已静音 (按 M 恢复)\033[0m"
-        elif [[ -f "$STATUS_FILE" && -s "$STATUS_FILE" ]]; then
-            IFS=$'\t' read -r cur_artist cur_title cur_started_ms cur_dur cur_listeners prev_artist prev_title < "$STATUS_FILE"
-            if [[ -n "$cur_title" && "$cur_title" != "未知曲目" ]]; then
-                CUR_ARTIST="$cur_artist"
-                CUR_TITLE="$cur_title"
-                if [[ -n "$prev_title" ]]; then
-                    if [[ -n "$prev_artist" ]]; then
-                        PREV_TRACK="${prev_artist} - ${prev_title}"
-                    else
-                        PREV_TRACK="${prev_title}"
-                    fi
-                fi
-                if [[ "$cur_title" != "$LAST_SEEN_TITLE" ]]; then
-                    LAST_SEEN_TITLE="$cur_title"
-                    SESSION_HISTORY+=("[$(date '+%H:%M')] ${cur_artist} - ${cur_title}")
-                    if [[ ${#SESSION_HISTORY[@]} -gt 10 ]]; then
-                        SESSION_HISTORY=("${SESSION_HISTORY[@]:1}")
-                    fi
-                fi
-                started_sec=$((cur_started_ms / 1000))
-                pos=$((now_epoch - started_sec))
-                [[ $pos -lt 0 ]] && pos=0
-                [[ $cur_dur -gt 0 && $pos -gt $cur_dur ]] && pos=$cur_dur
-                render_track_bar "$cur_artist" "$cur_title" "$pos" "$cur_dur" "$cur_listeners"
-            fi
+        elif [[ -n "$cur_title" && "$cur_title" != "未知曲目" ]]; then
+            started_sec=$((cur_started_ms / 1000))
+            pos=$((now_epoch - started_sec))
+            [[ $pos -lt 0 ]] && pos=0
+            [[ $cur_dur -gt 0 && $pos -gt $cur_dur ]] && pos=$cur_dur
+            render_track_bar "$cur_artist" "$cur_title" "$pos" "$cur_dur" "$cur_listeners"
         fi
     fi
 done

@@ -40,9 +40,9 @@ if [[ $EUID -eq 0 ]]; then
 fi
 
 if [[ "$1" == "-h" || "$1" == "--help" ]]; then
-    echo "用法: $0 [频道序号或ID] [音频源 1/2] [码率序号或ID] [网络协议 1/2/3]"
+    echo "用法: $0 [频道序号或ID] [音频源 1/2/3] [码率序号或ID] [网络协议 1/2/3]"
     echo "  频道:   启动时自动从服务端拉取最新启用频道 (支持传序号 1..N 或频道 ID 如 touhou)"
-    echo "  音频源: 1 = 国内音频源 (默认), 2 = 国际音频源"
+    echo "  音频源: 1 = 国内音频源 (默认), 2 = 国际音频源, 3 = 阿里 ESA 节点"
     echo "  码率:   按所选频道可用码率动态列表 (默认 1 = 最高音质，通常 1=320k, 2=128k, 3=96k)"
     echo "  协议:   1 = 强制 IPv4, 2 = 强制 IPv6, 3 = 自动双栈 (默认)"
     echo "示例:"
@@ -63,9 +63,9 @@ API_STATIONS_URL="${API_BASE}/api/stations"
 API_ANNOUNCEMENTS_URL="${ACCOUNT_API_BASE}/api/announcements"
 CACHE_DIR="$HOME/.cache/thmr-cli"
 CONTACT_CACHE_FILE="$CACHE_DIR/contact"
-FIFO_PATH="/tmp/radio_stream_${UID}.fifo"
-VLC_SOCK="/tmp/vlc_ctrl_${UID}.sock"
-MPV_SOCK="/tmp/mpv_ctrl_${UID}.sock"
+FIFO_PATH="/tmp/radio_stream_${UID}_$$.fifo"
+VLC_SOCK="/tmp/vlc_ctrl_${UID}_$$.sock"
+MPV_SOCK="/tmp/mpv_ctrl_${UID}_$$.sock"
 PLAYER_SOCK=""
 LOG_FILE=$(mktemp /tmp/curl_radio_log.XXXXXX)
 PLAYER_LOG=$(mktemp /tmp/thmr_player_log.XXXXXX)
@@ -320,7 +320,7 @@ cleanup() {
     local rc="${1:-$?}"
     [[ "$CLEANED_UP" -eq 1 ]] && exit "$rc"
     CLEANED_UP=1
-    trap - INT TERM EXIT
+    trap - INT TERM HUP EXIT
 
     if [[ -z "$PLAYER_PID" && -z "$CURL_PID" && ! -S "$VLC_SOCK" && ! -S "$MPV_SOCK" ]]; then
         rm -f "$FIFO_PATH" "$VLC_SOCK" "$MPV_SOCK" "$LOG_FILE" "$PLAYER_LOG" "$STATUS_FILE" "${STATUS_FILE}.tmp" "$STATUS_RAW" "${STATUS_RAW}.tmp" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" 2>/dev/null
@@ -363,7 +363,7 @@ cleanup() {
     echo -e "\033[1;32m[$(date '+%H:%M:%S')] 进程、套接字与管道已全部清理完毕，安全退出。\033[0m"
     exit "$rc"
 }
-trap 'cleanup 0' INT TERM
+trap 'cleanup 0' INT TERM HUP
 trap 'cleanup $?' EXIT
 
 # 执行依赖检测与安装
@@ -927,15 +927,20 @@ if [[ -z "$SOURCE_CHOICE" ]]; then
     echo "步骤 2/4：请选择音频源线路："
     echo "  1) 国内音频源 (radio.zyghit.cn) [低延迟，国内推荐]"
     echo "  2) 国际音频源 (radio.yunmoan.cn) [海外优质节点]"
+    echo "  3) 阿里 ESA 节点 (esa.radio.yunmoan.cn) [阿里云 ESA 加速]"
     echo "--------------------------------------------------"
 
-    read_prompt "请输入选项 [1/2，直接回车默认选 1]: " SOURCE_CHOICE 1
+    read_prompt "请输入选项 [1/2/3，直接回车默认选 1]: " SOURCE_CHOICE 1
 fi
 
 case "$SOURCE_CHOICE" in
-    2)
+    2|yunmoan|radio.yunmoan.cn)
         SOURCE_HOST="https://radio.yunmoan.cn"
         SOURCE_NAME="国际音频源 (yunmoan.cn)"
+        ;;
+    3|esa|ESA|esa.radio.yunmoan.cn)
+        SOURCE_HOST="https://esa.radio.yunmoan.cn"
+        SOURCE_NAME="阿里 ESA 节点 (esa.radio.yunmoan.cn)"
         ;;
     *)
         SOURCE_HOST="https://radio.zyghit.cn"
@@ -1190,9 +1195,9 @@ resolve_initial_volume
 send_vlc() {
     local cmd="$1"
     if command -v socat >/dev/null 2>&1; then
-        echo "$cmd" | socat - UNIX-CONNECT:"$VLC_SOCK" >/dev/null 2>&1
+        printf '%s\nlogout\n' "$cmd" | socat -T 0.5 -t 0.08 - UNIX-CONNECT:"$VLC_SOCK" >/dev/null 2>&1
     elif command -v nc >/dev/null 2>&1; then
-        echo "$cmd" | nc -U "$VLC_SOCK" >/dev/null 2>&1
+        printf '%s\nlogout\n' "$cmd" | nc -w 1 -U "$VLC_SOCK" >/dev/null 2>&1
     fi
 }
 
@@ -1263,16 +1268,16 @@ fi
 
 send_vlc_and_get_vol() {
     local cmd="$1"
+    local out=""
     if command -v socat >/dev/null 2>&1; then
-        local out
-        out=$(printf '%s\nstatus\n' "$cmd" | socat -t 0.08 - UNIX-CONNECT:"$VLC_SOCK" 2>/dev/null)
-        if [[ "$out" =~ audio\ volume:\ ([0-9]+) ]]; then
-            local raw_vol="${BASH_REMATCH[1]}"
-            echo $(( (raw_vol * 100 + 128) / 256 ))
-            return 0
-        fi
-    else
-        send_vlc "$cmd"
+        out=$(printf '%s\nstatus\nlogout\n' "$cmd" | socat -T 0.5 -t 0.08 - UNIX-CONNECT:"$VLC_SOCK" 2>/dev/null)
+    elif command -v nc >/dev/null 2>&1; then
+        out=$(printf '%s\nstatus\nlogout\n' "$cmd" | nc -w 1 -U "$VLC_SOCK" 2>/dev/null)
+    fi
+    if [[ "$out" =~ audio\ volume:\ ([0-9]+) ]]; then
+        local raw_vol="${BASH_REMATCH[1]}"
+        echo $(( (raw_vol * 100 + 128) / 256 ))
+        return 0
     fi
     return 1
 }
@@ -1283,7 +1288,7 @@ send_mpv() {
     if command -v socat >/dev/null 2>&1; then
         printf '%s\n' "$json_cmd" | socat -T 0.5 -t 0.08 - UNIX-CONNECT:"$MPV_SOCK" >/dev/null 2>&1
     elif command -v nc >/dev/null 2>&1; then
-        printf '%s\n' "$json_cmd" | nc -U "$MPV_SOCK" >/dev/null 2>&1
+        printf '%s\n' "$json_cmd" | nc -w 1 -U "$MPV_SOCK" >/dev/null 2>&1
     fi
 }
 
@@ -1750,45 +1755,50 @@ while true; do
         esac
     fi
 
-    # 实时刷新曲目元数据与进度条 (当未在调节音量时)
+    # 后台同步当前曲目元数据与本次收听历史（即使处于暂停/静音/调音量状态也持续更新）
     now_epoch=$(date +%s)
+    cur_artist="" cur_title="" cur_started_ms=0 cur_dur=0 cur_listeners=0 prev_artist="" prev_title=""
+    if [[ -f "$STATUS_FILE" && -s "$STATUS_FILE" ]]; then
+        IFS=$'\x1f' read -r cur_artist cur_title cur_started_ms cur_dur cur_listeners prev_artist prev_title < "$STATUS_FILE"
+        if [[ -n "$cur_title" && "$cur_title" != "未知曲目" ]]; then
+            CUR_ARTIST="$cur_artist"
+            CUR_TITLE="$cur_title"
+            if [[ -n "$prev_title" ]]; then
+                if [[ -n "$prev_artist" ]]; then
+                    PREV_TRACK="${prev_artist} - ${prev_title}"
+                else
+                    PREV_TRACK="${prev_title}"
+                fi
+            fi
+            if [[ "$cur_title" != "$LAST_SEEN_TITLE" ]]; then
+                LAST_SEEN_TITLE="$cur_title"
+                SESSION_HISTORY+=("[$(date '+%H:%M')] ${cur_artist} - ${cur_title}")
+                if [[ ${#SESSION_HISTORY[@]} -gt 10 ]]; then
+                    SESSION_HISTORY=("${SESSION_HISTORY[@]:1}")
+                fi
+                if [[ "$PLAYER_BACKEND" == "mpv" && -n "$MPRIS_PLAYER" ]]; then
+                    if [[ -n "$cur_artist" && "$cur_artist" != "未知艺术家" ]]; then
+                        mpv_set_media_title "${cur_artist} - ${cur_title}"
+                    else
+                        mpv_set_media_title "${cur_title}"
+                    fi
+                fi
+            fi
+        fi
+    fi
+
+    # 实时刷新底部状态行（调音量提示期间不覆盖）
     if [[ $now_epoch -ge $SHOW_VOL_UNTIL ]]; then
         if [[ $IS_PAUSED -eq 1 ]]; then
             echo -ne "\r\033[K\033[1;33m[$(date '+%H:%M:%S')] ⏸ 播放已暂停 (按 Space 或 P 恢复)\033[0m"
         elif [[ $IS_MUTED -eq 1 ]]; then
             echo -ne "\r\033[K\033[1;31m[$(date '+%H:%M:%S')] 🔇 已静音 (按 M 恢复)\033[0m"
-        elif [[ -f "$STATUS_FILE" && -s "$STATUS_FILE" ]]; then
-            IFS=$'\x1f' read -r cur_artist cur_title cur_started_ms cur_dur cur_listeners prev_artist prev_title < "$STATUS_FILE"
-            if [[ -n "$cur_title" && "$cur_title" != "未知曲目" ]]; then
-                CUR_ARTIST="$cur_artist"
-                CUR_TITLE="$cur_title"
-                if [[ -n "$prev_title" ]]; then
-                    if [[ -n "$prev_artist" ]]; then
-                        PREV_TRACK="${prev_artist} - ${prev_title}"
-                    else
-                        PREV_TRACK="${prev_title}"
-                    fi
-                fi
-                if [[ "$cur_title" != "$LAST_SEEN_TITLE" ]]; then
-                    LAST_SEEN_TITLE="$cur_title"
-                    SESSION_HISTORY+=("[$(date '+%H:%M')] ${cur_artist} - ${cur_title}")
-                    if [[ ${#SESSION_HISTORY[@]} -gt 10 ]]; then
-                        SESSION_HISTORY=("${SESSION_HISTORY[@]:1}")
-                    fi
-                    if [[ "$PLAYER_BACKEND" == "mpv" && -n "$MPRIS_PLAYER" ]]; then
-                        if [[ -n "$cur_artist" && "$cur_artist" != "未知艺术家" ]]; then
-                            mpv_set_media_title "${cur_artist} - ${cur_title}"
-                        else
-                            mpv_set_media_title "${cur_title}"
-                        fi
-                    fi
-                fi
-                started_sec=$((cur_started_ms / 1000))
-                pos=$((now_epoch - started_sec))
-                [[ $pos -lt 0 ]] && pos=0
-                [[ $cur_dur -gt 0 && $pos -gt $cur_dur ]] && pos=$cur_dur
-                render_track_bar "$cur_artist" "$cur_title" "$pos" "$cur_dur" "$cur_listeners"
-            fi
+        elif [[ -n "$cur_title" && "$cur_title" != "未知曲目" ]]; then
+            started_sec=$((cur_started_ms / 1000))
+            pos=$((now_epoch - started_sec))
+            [[ $pos -lt 0 ]] && pos=0
+            [[ $cur_dur -gt 0 && $pos -gt $cur_dur ]] && pos=$cur_dur
+            render_track_bar "$cur_artist" "$cur_title" "$pos" "$cur_dur" "$cur_listeners"
         fi
     fi
 done
