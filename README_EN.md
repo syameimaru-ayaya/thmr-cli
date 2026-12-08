@@ -52,12 +52,14 @@ Crafted for Linux terminal lovers, developers, headless workstations, and minima
 | :--- | :--- | :--- |
 | **Bash** | Script execution shell | 4.0+ |
 | **curl** | High-performance audio streaming & API calls | Any standard release |
-| **vlc** (`cvlc`) | Audio decoding & playback engine | VLC 3.x+ |
+| **vlc** (`cvlc`) or **mpv** | Audio decoding & playback engine (`THMR_ENGINE=auto\|vlc\|mpv`) | VLC 3.x+ / mpv (optional `mpv-mpris` for MPRIS) |
 | **socat** or **nc** | UNIX domain socket IPC controller | Either one |
 | **jq** or **python3** | JSON parsing for live track status & feedback submission | Either one |
 
 > [!TIP]
 > **Automatic Dependency Installation**: On **Debian/Ubuntu** or **RHEL/CentOS/Fedora/Rocky/AlmaLinux**, the script will automatically detect missing packages and offer to install them via `sudo`.
+> 
+> **Note for RHEL / Fedora-based systems**: Default core repositories on **RHEL / CentOS / Rocky Linux / AlmaLinux** do not ship `vlc` or `mpv` (and Fedora requires **RPM Fusion** for `vlc` / full codecs). Please enable **EPEL** (plus `crb`/`powertools` on EL9/EL8) and **RPM Fusion** repositories first before relying on automatic or `dnf` package installation.
 > 
 > For other distributions, please install dependencies manually as shown below.
 
@@ -118,7 +120,7 @@ chmod +x thmr-cli-macos.sh
 When prompted upon startup:
 
 1. **Select Radio Channel**:
-   - The Linux client dynamically fetches enabled channels, track counts, and listener counts from the backend (`/api/channels` & `/api/stations`) on startup (automatically falling back to built-in `touhou` / `touhou-curated` defaults if offline or timed out)
+   - Both Linux and macOS clients dynamically fetch enabled channels, track counts, listener counts, and site announcements from the backend (`/api/channels`, `/api/stations`, & `/api/announcements`) on startup (automatically falling back to built-in `touhou` / `touhou-curated` defaults if offline or timed out), and support `THMR_STREAM_TOKEN` if a station enables `streamAuth`
    - Enter an index (`1..N`) or a channel ID (e.g., `touhou`, `touhou-curated`)
    - *(Press Enter to select `1` by default)*
 2. **Select Streaming Route**:
@@ -126,7 +128,7 @@ When prompted upon startup:
    - `2`: International Server (`radio.yunmoan.cn`) [Global node]
    - *(Press Enter to select `1` by default)*
 3. **Select Audio Bitrate Profile**:
-   - The Linux client dynamically lists enabled bitrate profiles for the chosen station sorted from highest to lowest (typically `320k`, `128k`, `96k`, etc.; falls back to default profiles when unavailable)
+   - Dynamically lists enabled bitrate profiles for the chosen station sorted from highest to lowest (typically `320k`, `128k`, `96k`, etc.; falls back to default profiles when unavailable)
    - Enter an index (`1..M`) or a bitrate ID (e.g., `128k`)
    - *(Press Enter to select `1`, highest quality, by default)*
 4. **Select IP Protocol**:
@@ -136,9 +138,10 @@ When prompted upon startup:
    - *(Press Enter to select `3` by default)*
 
 > [!TIP]
-> **Quick Launch**: Arguments can be passed directly to skip interactive prompts (the Linux client accepts either indices or channel/bitrate IDs):
+> **Quick Launch**: Arguments can be passed directly to skip interactive prompts (both Linux and macOS clients accept either indices or channel/bitrate IDs):
 > - `./thmr-cli-linux.sh 1 1 1 3` (1st channel + Domestic source + Highest quality + Dual-Stack)
 > - `./thmr-cli-linux.sh touhou-curated 1 128k 3` (Launch directly by channel ID and bitrate ID)
+> - `THMR_ENGINE=mpv ./thmr-cli-linux.sh` (Force `mpv` engine; `auto` prefers installed `vlc`, else uses `mpv` if available)
 > - `./thmr-cli-macos.sh 1 1 1 3` (macOS native quick launch)
 
 #### Hotkeys during Playback

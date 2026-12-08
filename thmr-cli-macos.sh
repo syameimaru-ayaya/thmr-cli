@@ -45,6 +45,10 @@ if [[ $EUID -eq 0 ]]; then
 fi
 
 API_BASE="https://radio.yunmoan.cn"
+ACCOUNT_API_BASE="https://thmr.yunmoan.cn"
+API_CHANNELS_URL="${ACCOUNT_API_BASE}/api/channels"
+API_STATIONS_URL="${API_BASE}/api/stations"
+API_ANNOUNCEMENTS_URL="${ACCOUNT_API_BASE}/api/announcements"
 PLAYER_VERSION="1.2.0"
 CACHE_DIR="$HOME/.cache/thmr-cli"
 SWIFT_BIN="$CACHE_DIR/thmr-player-macos-v${PLAYER_VERSION}"
@@ -54,6 +58,10 @@ LOG_FILE=$(mktemp /tmp/thmr_radio_log.XXXXXX)
 STATUS_FILE=$(mktemp /tmp/thmr_status.XXXXXX)
 STATUS_RAW=$(mktemp /tmp/thmr_raw.XXXXXX)
 STATUS_SCRIPT=$(mktemp /tmp/thmr_parser.XXXXXX)
+CHANNELS_RAW=$(mktemp /tmp/thmr_channels.XXXXXX)
+STATIONS_RAW=$(mktemp /tmp/thmr_stations.XXXXXX)
+ANNOUNCEMENTS_RAW=$(mktemp /tmp/thmr_announcements.XXXXXX)
+THMR_STREAM_TOKEN="${THMR_STREAM_TOKEN:-}"
 
 PLAYER_BACKEND=""   # "native" 或 "vlc"
 VLC_BIN=""
@@ -413,13 +421,16 @@ EOF
 CLEANED_UP=0
 # ----------------- 3. 全局清理钩子 (彻底防残留) -----------------
 cleanup() {
-    [[ "$CLEANED_UP" -eq 1 ]] && exit 0
+    local rc="${1:-$?}"
+    [[ "$CLEANED_UP" -eq 1 ]] && exit "$rc"
     CLEANED_UP=1
     trap - INT TERM EXIT
 
-    # 若未进入播放流程（如 --help 或参数验证退出），静默退出
+    # 若未进入播放流程（如 --help 或参数验证退出），静默清理后退出
     if [[ -z "$PLAYER_PID" && -z "$CURL_PID" && ! -S "$CTRL_SOCK" ]]; then
-        exit 0
+        rm -f "$CTRL_SOCK" "$FIFO_PATH" "$LOG_FILE" "$STATUS_FILE" "$STATUS_RAW" "$STATUS_SCRIPT" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" 2>/dev/null
+        tput cnorm 2>/dev/null
+        exit "$rc"
     fi
 
     echo -e "\n\n\033[1;33m[$(date '+%H:%M:%S')] 正在停止播放并彻底回收资源...\033[0m"
@@ -449,33 +460,294 @@ cleanup() {
     exec 3>&- 2>/dev/null
 
     # 5. 彻底清理临时文件与套接字
-    rm -f "$CTRL_SOCK" "$FIFO_PATH" "$LOG_FILE" "$STATUS_FILE" "$STATUS_RAW" "$STATUS_SCRIPT" 2>/dev/null
+    rm -f "$CTRL_SOCK" "$FIFO_PATH" "$LOG_FILE" "$STATUS_FILE" "$STATUS_RAW" "$STATUS_SCRIPT" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" 2>/dev/null
 
     # 6. 恢复终端光标
     tput cnorm 2>/dev/null
 
     echo -e "\033[1;32m[$(date '+%H:%M:%S')] 进程与套接字已全部清理完毕，安全退出。\033[0m"
-    exit 0
+    exit "$rc"
 }
-trap cleanup INT TERM EXIT
+trap 'cleanup 0' INT TERM
+trap 'cleanup $?' EXIT
 
 # 执行引擎探测
 detect_engine
 
-# ----------------- 4. 启动前交互式配置 (频道、音频源、码率 & IP协议) -----------------
+# ----------------- 4. 启动前交互式配置 (动态频道、音频源、动态码率 & IP协议) -----------------
 if [[ "$1" == "-h" || "$1" == "--help" ]]; then
-    echo "用法: $0 [频道 1/2] [音频源 1/2] [码率 1/2/3] [网络协议 1/2/3]"
-    echo "  频道:   1 = 东方综合主频道 (默认 · 13万首全量随机)"
-    echo "          2 = 东方综合精选频道 (500+首人工精选)"
+    echo "用法: $0 [频道序号或ID] [音频源 1/2] [码率序号或ID] [网络协议 1/2/3]"
+    echo "  频道:   启动时自动从服务端拉取最新启用频道 (支持传序号 1..N 或频道 ID 如 touhou)"
     echo "  音频源: 1 = 国内音频源 (默认), 2 = 国际音频源"
-    echo "  码率:   1 = 320 kbps (默认 · 极高音质), 2 = 128 kbps, 3 = 96 kbps"
+    echo "  码率:   按所选频道可用码率动态列表 (默认 1 = 最高音质，通常 1=320k, 2=128k, 3=96k)"
     echo "  协议:   1 = 强制 IPv4, 2 = 强制 IPv6, 3 = 自动双栈 (默认)"
     echo "示例:"
     echo "  $0                # 全交互式引导启动"
-    echo "  $0 1 1 1 3        # 主频道 + 国内源 + 320k + 自动双栈 (快速启动)"
-    echo "  $0 2 1 2 3        # 精选频道 + 国内源 + 128k + 自动双栈"
+    echo "  $0 1 1 1 3        # 第1个频道 + 国内源 + 最高音质 + 自动双栈 (快速启动)"
+    echo "  $0 touhou-curated 1 128k 3  # 按频道 ID 与码率 ID 直接启动"
+    echo "环境变量:"
+    echo "  THMR_ENGINE=native|vlc    指定播放引擎 (默认优先原生 AVPlayer，其次 VLC)"
+    echo "  THMR_STREAM_TOKEN=<token> 流鉴权令牌 (仅当所选频道开启 streamAuth 时需要)"
     exit 0
 fi
+
+read_prompt() {
+    local prompt_text="$1"
+    local var_name="$2"
+    local default_val="${3:-}"
+    local input_val=""
+
+    if [ -t 0 ]; then
+        read -rp "$prompt_text" input_val
+    elif [ -r /dev/tty ] && [ -t 1 ]; then
+        read -rp "$prompt_text" input_val < /dev/tty
+    else
+        input_val="$default_val"
+    fi
+
+    printf -v "$var_name" '%s' "$input_val"
+}
+
+parse_channels_and_stations() {
+    local ch_file="$1"
+    local st_file="$2"
+    osascript -l JavaScript - "$ch_file" "$st_file" << 'EOF' 2>/dev/null
+function readJsonArray(path) {
+    try {
+        var data = $.NSFileManager.defaultManager.contentsAtPath(path);
+        if (!data) return [];
+        var str = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding).js;
+        var parsed = JSON.parse(str);
+        return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+        return [];
+    }
+}
+function clean(v) {
+    return String(v == null ? "" : v).replace(/[\t\r\n]+/g, " ").trim();
+}
+function run(argv) {
+    var channels = readJsonArray(argv[0]);
+    var stations = readJsonArray(argv[1]);
+    var stmap = {};
+    for (var i = 0; i < stations.length; i++) {
+        var s = stations[i];
+        if (s && typeof s === "object" && s.id) {
+            stmap[String(s.id)] = s;
+        }
+    }
+    var enabledCh = [];
+    for (var i = 0; i < channels.length; i++) {
+        var c = channels[i];
+        if (c && typeof c === "object" && c.enabled === true && c.categorize) {
+            enabledCh.push(c);
+        }
+    }
+    var lines = [];
+    if (enabledCh.length > 0) {
+        for (var i = 0; i < enabledCh.length; i++) {
+            var c = enabledCh[i];
+            var cid = String(c.categorize);
+            var s = stmap[cid] || {};
+            var name = clean(c.name || s.name || cid);
+            var tc = (s.trackCount != null) ? String(s.trackCount) : "";
+            var ls = (s.listeners != null) ? String(s.listeners) : "";
+            lines.push([clean(cid), name, tc, ls].join("\t"));
+        }
+    } else {
+        for (var i = 0; i < stations.length; i++) {
+            var s = stations[i];
+            if (s && typeof s === "object" && s.enabled === true && s.publicEnabled !== false && s.id) {
+                var sid = String(s.id);
+                var name = clean(s.name || sid);
+                var tc = (s.trackCount != null) ? String(s.trackCount) : "";
+                var ls = (s.listeners != null) ? String(s.listeners) : "";
+                lines.push([clean(sid), name, tc, ls].join("\t"));
+            }
+        }
+    }
+    return lines.join("\n");
+}
+EOF
+}
+
+parse_station_bitrates() {
+    local st_file="$1"
+    local target_id="$2"
+    osascript -l JavaScript - "$st_file" "$target_id" << 'EOF' 2>/dev/null
+function run(argv) {
+    try {
+        var data = $.NSFileManager.defaultManager.contentsAtPath(argv[0]);
+        if (!data) return "";
+        var str = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding).js;
+        var stations = JSON.parse(str);
+        if (!Array.isArray(stations)) return "";
+        var target = null;
+        for (var i = 0; i < stations.length; i++) {
+            if (stations[i] && stations[i].id === argv[1]) {
+                target = stations[i];
+                break;
+            }
+        }
+        if (!target || !Array.isArray(target.bitrates)) return "";
+        var list = [];
+        for (var i = 0; i < target.bitrates.length; i++) {
+            var b = target.bitrates[i];
+            if (b && typeof b === "object" && b.enabled !== false && b.id) {
+                list.push({ id: String(b.id).replace(/[\t\r\n]+/g, " ").trim(), kbps: Number(b.bitrateKbps || 0) });
+            }
+        }
+        list.sort(function(a, b) { return b.kbps - a.kbps; });
+        var out = [];
+        for (var i = 0; i < list.length; i++) {
+            out.push(list[i].id + "\t" + String(list[i].kbps));
+        }
+        return out.join("\n");
+    } catch (e) {
+        return "";
+    }
+}
+EOF
+}
+
+is_station_stream_auth_enabled() {
+    local st_file="$1"
+    local target_id="$2"
+    osascript -l JavaScript - "$st_file" "$target_id" << 'EOF' 2>/dev/null || echo "0"
+function run(argv) {
+    try {
+        var data = $.NSFileManager.defaultManager.contentsAtPath(argv[0]);
+        if (!data) return "0";
+        var str = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding).js;
+        var stations = JSON.parse(str);
+        if (!Array.isArray(stations)) return "0";
+        for (var i = 0; i < stations.length; i++) {
+            var s = stations[i];
+            if (s && s.id === argv[1]) {
+                return s.streamAuthEnabled === true ? "1" : "0";
+            }
+        }
+        return "0";
+    } catch (e) {
+        return "0";
+    }
+}
+EOF
+}
+
+parse_announcements_json() {
+    local ann_file="$1"
+    [[ ! -s "$ann_file" ]] && return 0
+    osascript -l JavaScript - "$ann_file" << 'EOF' 2>/dev/null
+function clean(v) {
+    var s = String(v == null ? "" : v).replace(/[\t\r\n]+/g, " ").trim();
+    s = s.replace(/\*\*|__|`/g, "");
+    s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1 ($2)");
+    return s.trim();
+}
+function run(argv) {
+    try {
+        var data = $.NSFileManager.defaultManager.contentsAtPath(argv[0]);
+        if (!data) return "";
+        var str = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding).js;
+        var d = JSON.parse(str);
+        if (!d || typeof d !== "object" || Array.isArray(d)) return "";
+        var slots = ["header", "popup", "marquee"];
+        var lines = [];
+        for (var i = 0; i < slots.length; i++) {
+            var slot = slots[i];
+            var item = d[slot];
+            if (item && typeof item === "object") {
+                var title = clean(item.title || "");
+                var msg = clean(item.message || "");
+                if (msg) {
+                    lines.push([slot, title, msg].join("\t"));
+                }
+            }
+        }
+        return lines.join("\n");
+    } catch (e) {
+        return "";
+    }
+}
+EOF
+}
+
+build_url_with_token() {
+    local base_url="$1"
+    local token="$2"
+    if [[ -z "$token" ]]; then
+        echo "$base_url"
+        return 0
+    fi
+    local encoded
+    encoded=$(osascript -l JavaScript -e 'function run(argv) { return encodeURIComponent(argv[0]); }' "$token" 2>/dev/null)
+    if [[ -n "$encoded" ]]; then
+        echo "${base_url}?token=${encoded}"
+    else
+        echo "${base_url}?token=${token}"
+    fi
+}
+
+probe_stream_http_code() {
+    local url="$1"
+    local hdr_file
+    hdr_file=$(mktemp /tmp/thmr_hdr.XXXXXX)
+    curl -sS -L -D "$hdr_file" --connect-timeout 3 --max-time 2 $IP_FLAG "$url" 2>/dev/null | head -c 1 >/dev/null || true
+    local code
+    code=$(awk '/^HTTP\//{c=$2} END{print c+0}' "$hdr_file" 2>/dev/null)
+    rm -f "$hdr_file"
+    echo "${code:-0}"
+}
+
+resolve_stream_url() {
+    local live_base="${SOURCE_HOST}/live/${STATION_ID}/${PROFILE_ID}"
+    local radio_base="${SOURCE_HOST}/radio/${STATION_ID}/${PROFILE_ID}"
+    local live_url radio_url code
+    live_url=$(build_url_with_token "$live_base" "$THMR_STREAM_TOKEN")
+    radio_url=$(build_url_with_token "$radio_base" "$THMR_STREAM_TOKEN")
+
+    code=$(probe_stream_http_code "$live_url")
+    if [[ "$code" == "401" || "$code" == "403" ]]; then
+        echo -e "\n\033[1;31m[错误] 频道 ${STATION_ID} 播放鉴权失败 (HTTP ${code})！\033[0m" >&2
+        echo -e "\033[1;33m请检查环境变量 THMR_STREAM_TOKEN 是否设置且有效。\033[0m" >&2
+        exit 1
+    elif [[ "$code" == "404" ]]; then
+        code=$(probe_stream_http_code "$radio_url")
+        if [[ "$code" == "401" || "$code" == "403" ]]; then
+            echo -e "\n\033[1;31m[错误] 频道 ${STATION_ID} 播放鉴权失败 (HTTP ${code})！\033[0m" >&2
+            echo -e "\033[1;33m请检查环境变量 THMR_STREAM_TOKEN 是否设置且有效。\033[0m" >&2
+            exit 1
+        fi
+        STREAM_URL="$radio_url"
+    else
+        STREAM_URL="$live_url"
+    fi
+}
+
+resolve_ip_flag() {
+    case "$1" in
+        1)
+            IP_FLAG="-4"
+            IP_NAME="IPv4 Only"
+            ;;
+        2)
+            IP_FLAG="-6"
+            IP_NAME="IPv6 Only"
+            ;;
+        *)
+            IP_FLAG=""
+            IP_NAME="Dual-Stack (Auto)"
+            ;;
+    esac
+}
+
+CHANNEL_CHOICE=""
+SOURCE_CHOICE=""
+BITRATE_CHOICE=""
+USER_CHOICE=""
+IP_FLAG=""
+IP_NAME="Dual-Stack (Auto)"
 
 # 参数兼容：支持 4 参数、3 参数、2 参数或无参数交互
 if [[ $# -ge 4 ]]; then
@@ -483,48 +755,146 @@ if [[ $# -ge 4 ]]; then
     SOURCE_CHOICE="$2"
     BITRATE_CHOICE="$3"
     USER_CHOICE="$4"
+    resolve_ip_flag "$USER_CHOICE"
 elif [[ $# -eq 3 ]]; then
     CHANNEL_CHOICE="$1"
     SOURCE_CHOICE="$2"
     BITRATE_CHOICE=1
     USER_CHOICE="$3"
+    resolve_ip_flag "$USER_CHOICE"
 elif [[ $# -eq 2 ]]; then
     CHANNEL_CHOICE=1
     SOURCE_CHOICE="$1"
     BITRATE_CHOICE=1
     USER_CHOICE="$2"
-else
+    resolve_ip_flag "$USER_CHOICE"
+fi
+
+# 并发拉取最新频道、站点摘要与公告 (超时 4 秒，失败自动兜底)
+CHANNEL_IDS=()
+CHANNEL_NAMES=()
+CHANNEL_TRACKS=()
+CHANNEL_LISTENERS=()
+CHANNELS_FROM_FALLBACK=0
+
+fetch_channels() {
+    curl -sS --connect-timeout 3 --max-time 4 $IP_FLAG "$API_CHANNELS_URL" > "$CHANNELS_RAW" 2>/dev/null &
+    local pid_ch=$!
+    curl -sS --connect-timeout 3 --max-time 4 $IP_FLAG "$API_STATIONS_URL" > "$STATIONS_RAW" 2>/dev/null &
+    local pid_st=$!
+    curl -sS --connect-timeout 3 --max-time 4 $IP_FLAG "$API_ANNOUNCEMENTS_URL" > "$ANNOUNCEMENTS_RAW" 2>/dev/null &
+    local pid_ann=$!
+    wait "$pid_ch" 2>/dev/null
+    wait "$pid_st" 2>/dev/null
+    wait "$pid_ann" 2>/dev/null
+
+    local lines
+    lines=$(parse_channels_and_stations "$CHANNELS_RAW" "$STATIONS_RAW")
+    if [[ -n "$lines" ]]; then
+        while IFS=$'\t' read -r cid cname ctracks clisteners; do
+            [[ -z "$cid" ]] && continue
+            CHANNEL_IDS+=("$cid")
+            CHANNEL_NAMES+=("$cname")
+            CHANNEL_TRACKS+=("$ctracks")
+            CHANNEL_LISTENERS+=("$clisteners")
+        done <<< "$lines"
+    fi
+
+    if [[ ${#CHANNEL_IDS[@]} -eq 0 ]]; then
+        CHANNELS_FROM_FALLBACK=1
+        CHANNEL_IDS=("touhou" "touhou-curated")
+        CHANNEL_NAMES=("东方综合频道" "东方综合精选频道")
+        CHANNEL_TRACKS=("" "")
+        CHANNEL_LISTENERS=("" "")
+    fi
+}
+
+if [[ -z "$CHANNEL_CHOICE" ]]; then
     clear
     echo "=================================================="
     echo "       THMR东方网络电台流媒体播放端 (macOS 原生版)   "
     echo "         Maintainer: syameimaru-ayaya         "
     echo "=================================================="
+    echo -e "\033[1;34m正在从服务端获取最新频道列表...\033[0m"
+fi
+
+fetch_channels
+
+if [[ -z "$CHANNEL_CHOICE" ]]; then
+    clear
+    echo "=================================================="
+    echo "       THMR东方网络电台流媒体播放端 (macOS 原生版)   "
+    echo "         Maintainer: syameimaru-ayaya         "
+    echo "=================================================="
+    if [[ $CHANNELS_FROM_FALLBACK -eq 1 ]]; then
+        echo -e "\033[1;33m[提示] 无法拉取在线频道列表，已使用本地默认频道。\033[0m"
+    fi
+    ann_lines=$(parse_announcements_json "$ANNOUNCEMENTS_RAW")
+    if [[ -n "$ann_lines" ]]; then
+        while IFS=$'\t' read -r _slot ann_title ann_msg; do
+            [[ -z "$ann_msg" ]] && continue
+            if [[ -n "$ann_title" ]]; then
+                echo -e "\033[1;36m[公告] ${ann_title}: ${ann_msg}\033[0m"
+            else
+                echo -e "\033[1;36m[公告] ${ann_msg}\033[0m"
+            fi
+        done <<< "$ann_lines"
+        echo "--------------------------------------------------"
+    fi
     echo "步骤 1/4：请选择播放电台频道："
-    echo "  1) 东方音乐电台 (主频道) [全量随机 · 130,000+ 首曲目]"
-    echo "  2) 东方音乐电台 (精选频道) [人工精选 · 500+ 首优质同人曲]"
+    for ((i = 0; i < ${#CHANNEL_IDS[@]}; i++)); do
+        local_idx=$((i + 1))
+        local_meta=""
+        if [[ -n "${CHANNEL_TRACKS[i]}" && -n "${CHANNEL_LISTENERS[i]}" ]]; then
+            local_meta=" [${CHANNEL_TRACKS[i]} 首 · 🎧 ${CHANNEL_LISTENERS[i]}人]"
+        elif [[ -n "${CHANNEL_TRACKS[i]}" ]]; then
+            local_meta=" [${CHANNEL_TRACKS[i]} 首]"
+        elif [[ -n "${CHANNEL_LISTENERS[i]}" ]]; then
+            local_meta=" [🎧 ${CHANNEL_LISTENERS[i]}人]"
+        else
+            local_meta=" (${CHANNEL_IDS[i]})"
+        fi
+        echo "  ${local_idx}) ${CHANNEL_NAMES[i]}${local_meta}"
+    done
     echo "--------------------------------------------------"
 
-    if [ -t 0 ]; then
-        read -rp "请输入选项 [1/2，直接回车默认选 1]: " CHANNEL_CHOICE
-    elif [ -r /dev/tty ] && [ -t 1 ]; then
-        read -rp "请输入选项 [1/2，直接回车默认选 1]: " CHANNEL_CHOICE < /dev/tty
+    read_prompt "请输入选项 [1-${#CHANNEL_IDS[@]}，直接回车默认选 1]: " CHANNEL_CHOICE 1
+fi
+
+SELECTED_CH_IDX=0
+if [[ -n "$CHANNEL_CHOICE" ]]; then
+    if [[ "$CHANNEL_CHOICE" =~ ^[0-9]+$ ]] && [[ "$CHANNEL_CHOICE" -ge 1 && "$CHANNEL_CHOICE" -le ${#CHANNEL_IDS[@]} ]]; then
+        SELECTED_CH_IDX=$((CHANNEL_CHOICE - 1))
     else
-        CHANNEL_CHOICE=1
+        matched_ch=0
+        for ((i = 0; i < ${#CHANNEL_IDS[@]}; i++)); do
+            if [[ "${CHANNEL_IDS[i]}" == "$CHANNEL_CHOICE" ]]; then
+                SELECTED_CH_IDX=$i
+                matched_ch=1
+                break
+            fi
+        done
+        if [[ $matched_ch -eq 0 ]]; then
+            echo -e "\033[1;33m[提示] 未匹配到频道 \"$CHANNEL_CHOICE\"，默认使用第 1 个频道。\033[0m"
+            SELECTED_CH_IDX=0
+        fi
     fi
 fi
 
-case "$CHANNEL_CHOICE" in
-    2)
-        STATION_ID="touhou-curated"
-        STATION_NAME="东方综合精选频道"
-        ;;
-    *)
-        STATION_ID="touhou"
-        STATION_NAME="东方综合主频道"
-        ;;
-esac
-
+STATION_ID="${CHANNEL_IDS[$SELECTED_CH_IDX]}"
+STATION_NAME="${CHANNEL_NAMES[$SELECTED_CH_IDX]}"
 API_STATUS_URL="${API_BASE}/api/stations/${STATION_ID}/status"
+
+if [[ "$(is_station_stream_auth_enabled "$STATIONS_RAW" "$STATION_ID")" == "1" && -z "$THMR_STREAM_TOKEN" ]]; then
+    if [[ -t 0 || -r /dev/tty ]]; then
+        echo -e "\n\033[1;33m[提示] 频道 ${STATION_NAME} ($STATION_ID) 已开启流鉴权 (streamAuth)。\033[0m"
+        read_prompt "请输入 Stream Token (留空将退出): " THMR_STREAM_TOKEN ""
+    fi
+    if [[ -z "$THMR_STREAM_TOKEN" ]]; then
+        echo -e "\033[1;31m[错误] 频道 ${STATION_ID} 需要流鉴权令牌，请设置 THMR_STREAM_TOKEN 后重试。\033[0m" >&2
+        exit 1
+    fi
+fi
 
 if [[ -z "$SOURCE_CHOICE" ]]; then
     echo -e "\n已选定频道: \033[1;35m$STATION_NAME ($STATION_ID)\033[0m"
@@ -534,13 +904,7 @@ if [[ -z "$SOURCE_CHOICE" ]]; then
     echo "  2) 国际音频源 (radio.yunmoan.cn) [海外优质节点]"
     echo "--------------------------------------------------"
 
-    if [ -t 0 ]; then
-        read -rp "请输入选项 [1/2，直接回车默认选 1]: " SOURCE_CHOICE
-    elif [ -r /dev/tty ] && [ -t 1 ]; then
-        read -rp "请输入选项 [1/2，直接回车默认选 1]: " SOURCE_CHOICE < /dev/tty
-    else
-        SOURCE_CHOICE=1
-    fi
+    read_prompt "请输入选项 [1/2，直接回车默认选 1]: " SOURCE_CHOICE 1
 fi
 
 case "$SOURCE_CHOICE" in
@@ -554,40 +918,69 @@ case "$SOURCE_CHOICE" in
         ;;
 esac
 
+PROFILE_IDS=()
+PROFILE_NAMES=()
+bitrate_lines=$(parse_station_bitrates "$STATIONS_RAW" "$STATION_ID")
+if [[ -n "$bitrate_lines" ]]; then
+    while IFS=$'\t' read -r bid bkbps; do
+        [[ -z "$bid" ]] && continue
+        PROFILE_IDS+=("$bid")
+        if [[ "$bkbps" -ge 256 ]]; then
+            PROFILE_NAMES+=("${bkbps} kbps (极高音质)")
+        elif [[ "$bkbps" -ge 128 ]]; then
+            PROFILE_NAMES+=("${bkbps} kbps (标准音质)")
+        elif [[ "$bkbps" -gt 0 ]]; then
+            PROFILE_NAMES+=("${bkbps} kbps (轻量弱网)")
+        else
+            PROFILE_NAMES+=("$bid")
+        fi
+    done <<< "$bitrate_lines"
+fi
+
+if [[ ${#PROFILE_IDS[@]} -eq 0 ]]; then
+    PROFILE_IDS=("320k" "128k" "96k")
+    PROFILE_NAMES=("320 kbps (极高音质)" "128 kbps (标准音质)" "96 kbps (轻量弱网)")
+fi
+
 if [[ -z "$BITRATE_CHOICE" ]]; then
     echo -e "\n已选定音频源: \033[1;32m$SOURCE_NAME\033[0m"
     echo "--------------------------------------------------"
     echo "步骤 3/4：请选择音频码率档案："
-    echo "  1) 320 kbps [极高音质，默认推荐]"
-    echo "  2) 128 kbps [标准音质，节省流量]"
-    echo "  3) 96 kbps  [轻量低码率，弱网/校园网防卡顿]"
+    for ((i = 0; i < ${#PROFILE_IDS[@]}; i++)); do
+        local_idx=$((i + 1))
+        if [[ $i -eq 0 ]]; then
+            echo "  ${local_idx}) ${PROFILE_NAMES[i]} [默认推荐]"
+        else
+            echo "  ${local_idx}) ${PROFILE_NAMES[i]}"
+        fi
+    done
     echo "--------------------------------------------------"
 
-    if [ -t 0 ]; then
-        read -rp "请输入选项 [1/2/3，直接回车默认选 1]: " BITRATE_CHOICE
-    elif [ -r /dev/tty ] && [ -t 1 ]; then
-        read -rp "请输入选项 [1/2/3，直接回车默认选 1]: " BITRATE_CHOICE < /dev/tty
+    read_prompt "请输入选项 [1-${#PROFILE_IDS[@]}，直接回车默认选 1]: " BITRATE_CHOICE 1
+fi
+
+SELECTED_BR_IDX=0
+if [[ -n "$BITRATE_CHOICE" ]]; then
+    if [[ "$BITRATE_CHOICE" =~ ^[0-9]+$ ]] && [[ "$BITRATE_CHOICE" -ge 1 && "$BITRATE_CHOICE" -le ${#PROFILE_IDS[@]} ]]; then
+        SELECTED_BR_IDX=$((BITRATE_CHOICE - 1))
     else
-        BITRATE_CHOICE=1
+        matched_br=0
+        for ((i = 0; i < ${#PROFILE_IDS[@]}; i++)); do
+            if [[ "${PROFILE_IDS[i]}" == "$BITRATE_CHOICE" ]]; then
+                SELECTED_BR_IDX=$i
+                matched_br=1
+                break
+            fi
+        done
+        if [[ $matched_br -eq 0 ]]; then
+            echo -e "\033[1;33m[提示] 未匹配到码率 \"$BITRATE_CHOICE\"，默认使用第 1 个档位。\033[0m"
+            SELECTED_BR_IDX=0
+        fi
     fi
 fi
 
-case "$BITRATE_CHOICE" in
-    2)
-        PROFILE_ID="128k"
-        PROFILE_NAME="128 kbps (标准音质)"
-        ;;
-    3)
-        PROFILE_ID="96k"
-        PROFILE_NAME="96 kbps (轻量弱网)"
-        ;;
-    *)
-        PROFILE_ID="320k"
-        PROFILE_NAME="320 kbps (极高音质)"
-        ;;
-esac
-
-STREAM_URL="${SOURCE_HOST}/radio/${STATION_ID}/${PROFILE_ID}"
+PROFILE_ID="${PROFILE_IDS[$SELECTED_BR_IDX]}"
+PROFILE_NAME="${PROFILE_NAMES[$SELECTED_BR_IDX]}"
 
 if [[ -z "$USER_CHOICE" ]]; then
     echo -e "\n已选定音质: \033[1;33m$PROFILE_NAME\033[0m"
@@ -598,29 +991,11 @@ if [[ -z "$USER_CHOICE" ]]; then
     echo "  3) 自动双栈 (由系统调度)"
     echo "--------------------------------------------------"
 
-    if [ -t 0 ]; then
-        read -rp "请输入选项 [1/2/3，直接回车默认选 3]: " USER_CHOICE
-    elif [ -r /dev/tty ] && [ -t 1 ]; then
-        read -rp "请输入选项 [1/2/3，直接回车默认选 3]: " USER_CHOICE < /dev/tty
-    else
-        USER_CHOICE=3
-    fi
+    read_prompt "请输入选项 [1/2/3，直接回车默认选 3]: " USER_CHOICE 3
 fi
 
-case "$USER_CHOICE" in
-    1)
-        IP_FLAG="-4"
-        IP_NAME="IPv4 Only"
-        ;;
-    2)
-        IP_FLAG="-6"
-        IP_NAME="IPv6 Only"
-        ;;
-    *)
-        IP_FLAG=""
-        IP_NAME="Dual-Stack (Auto)"
-        ;;
-esac
+resolve_ip_flag "$USER_CHOICE"
+resolve_stream_url
 
 render_main_header() {
     clear
@@ -725,20 +1100,17 @@ handle_feedback() {
     echo "  2) 音频损坏 / 播放异常 (playback)"
     echo "  3) 标签错误 / 歌名有误 (metadata)"
     echo "  4) 非音乐 / 空白音频 (non-music)"
-    echo "  5) 版权投诉 / 内容违规 (violation)"
+    echo "  5) 内容违规 (violation)"
     echo "  6) 其他问题 (other)"
+    echo "  7) 版权投诉 (copyright)"
+    echo "  8) 版权下架请求 (copyright-takedown)"
+    echo "  9) 版权署名补全 (copyright-attribution)"
+    echo " 10) 版权授权声明 (copyright-permission)"
     echo "  0) 取消返回"
     echo "--------------------------------------------------"
 
     local type_choice=""
-    if [ -t 0 ]; then
-        read -rp "请输入类型编号 [1-6, 0 取消, 默认 1]: " type_choice
-    elif [ -r /dev/tty ]; then
-        read -rp "请输入类型编号 [1-6, 0 取消, 默认 1]: " type_choice < /dev/tty
-    else
-        type_choice=0
-    fi
-
+    read_prompt "请输入类型编号 [1-10, 0 取消, 默认 1]: " type_choice 0
     [[ -z "$type_choice" ]] && type_choice=1
 
     local fb_type=""
@@ -749,6 +1121,10 @@ handle_feedback() {
         4) fb_type="non-music" ;;
         5) fb_type="violation" ;;
         6) fb_type="other" ;;
+        7) fb_type="copyright" ;;
+        8) fb_type="copyright-takedown" ;;
+        9) fb_type="copyright-attribution" ;;
+        10) fb_type="copyright-permission" ;;
         0|q|Q)
             echo -e "\033[1;33m已取消反馈，正在返回主界面...\033[0m"
             sleep 1
@@ -804,9 +1180,13 @@ handle_feedback() {
         }
     ' "$fb_type" "$fb_contact" "$fb_msg" 2>/dev/null)
 
+    local token_hdr=()
+    [[ -n "$THMR_STREAM_TOKEN" ]] && token_hdr=(-H "X-Stream-Token: ${THMR_STREAM_TOKEN}")
+
     local resp
-    resp=$(curl -sS -X POST "${API_BASE}/api/stations/${STATION_ID}/feedback" \
+    resp=$(curl -sS --max-time 8 $IP_FLAG -X POST "${API_BASE}/api/stations/${STATION_ID}/feedback" \
         -H "Content-Type: application/json" \
+        "${token_hdr[@]}" \
         -d "$payload" 2>/dev/null)
 
     local fb_result
@@ -967,7 +1347,7 @@ done
 if [[ ! -S "$CTRL_SOCK" ]]; then
     echo -e "\033[1;31m[错误] 控制套接字初始化失败！日志如下：\033[0m"
     cat "$LOG_FILE" 2>/dev/null
-    cleanup
+    cleanup 1
 fi
 
 echo -ne "\r\033[K\033[1;32m[$(date '+%H:%M:%S')] 播放已就绪，正在获取当前曲目信息...\033[0m"
@@ -975,7 +1355,7 @@ echo -ne "\r\033[K\033[1;32m[$(date '+%H:%M:%S')] 播放已就绪，正在获取
 # ----------------- 6. 启动后台曲目状态轮询进程 -----------------
 status_fetcher() {
     while true; do
-        if curl -sS --max-time 4 "$API_STATUS_URL" > "$STATUS_RAW" 2>/dev/null; then
+        if curl -sS --max-time 4 $IP_FLAG "$API_STATUS_URL" > "$STATUS_RAW" 2>/dev/null; then
             local parsed
             parsed=$(osascript -l JavaScript "$STATUS_SCRIPT" "$STATUS_RAW" 2>/dev/null)
             if [[ -n "$parsed" ]]; then
@@ -1123,4 +1503,4 @@ while true; do
     fi
 done
 
-cleanup
+cleanup 0
