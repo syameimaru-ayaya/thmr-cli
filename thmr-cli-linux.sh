@@ -1512,10 +1512,10 @@ handle_feedback() {
     esac
 
     # 联系方式 (优先读取本地缓存，留空使用默认)
-    local default_contact="thmr-cli-user"
+    local default_contact="User"
     if [[ -f "$CONTACT_CACHE_FILE" ]]; then
         default_contact=$(cat "$CONTACT_CACHE_FILE" 2>/dev/null)
-        [[ -z "$default_contact" ]] && default_contact="thmr-cli-user"
+        [[ -z "$default_contact" ]] && default_contact="User"
     fi
 
     local fb_contact=""
