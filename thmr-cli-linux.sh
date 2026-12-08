@@ -52,6 +52,7 @@ if [[ "$1" == "-h" || "$1" == "--help" ]]; then
     echo "环境变量:"
     echo "  THMR_ENGINE=auto|vlc|mpv  指定播放引擎 (默认 auto: 优先已安装的 vlc，否则自动使用 mpv)"
     echo "  THMR_STREAM_TOKEN=<token> 流鉴权令牌 (仅当所选频道开启 streamAuth 时需要)"
+    echo "  THMR_VOLUME=<0-100>       初始播放音量百分比 (默认 30)"
     exit 0
 fi
 
@@ -67,6 +68,7 @@ VLC_SOCK="/tmp/vlc_ctrl_${UID}.sock"
 MPV_SOCK="/tmp/mpv_ctrl_${UID}.sock"
 PLAYER_SOCK=""
 LOG_FILE=$(mktemp /tmp/curl_radio_log.XXXXXX)
+PLAYER_LOG=$(mktemp /tmp/thmr_player_log.XXXXXX)
 STATUS_FILE=$(mktemp /tmp/thmr_status.XXXXXX)
 STATUS_RAW=$(mktemp /tmp/thmr_raw.XXXXXX)
 CHANNELS_RAW=$(mktemp /tmp/thmr_channels.XXXXXX)
@@ -76,6 +78,8 @@ ANNOUNCEMENTS_RAW=$(mktemp /tmp/thmr_announcements.XXXXXX)
 MAIN_PID=$$
 THMR_ENGINE="${THMR_ENGINE:-auto}"
 THMR_STREAM_TOKEN="${THMR_STREAM_TOKEN:-}"
+THMR_VOLUME="${THMR_VOLUME:-30}"
+INIT_VOL=30
 PLAYER_BACKEND=""
 VLC_BIN=""
 CURL_PID=""
@@ -112,6 +116,8 @@ resolve_player_backend() {
 find_mpv_mpris_plugin() {
     local xdg_cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
     local candidates=(
+        "${xdg_cfg}/mpv/scripts/mpris.so"
+        "$HOME/.config/mpv/scripts/mpris.so"
         "/etc/mpv/scripts/mpris.so"
         "/usr/lib/mpv-mpris/mpris.so"
         "/usr/lib/mpv/mpris.so"
@@ -119,8 +125,6 @@ find_mpv_mpris_plugin() {
         "/usr/lib64/mpv/mpris.so"
         "/usr/local/lib/mpv-mpris/mpris.so"
         "/usr/local/lib/mpv/mpris.so"
-        "${xdg_cfg}/mpv/scripts/mpris.so"
-        "$HOME/.config/mpv/scripts/mpris.so"
     )
     local p
     for p in /usr/lib/*/mpv-mpris/mpris.so; do
@@ -319,7 +323,7 @@ cleanup() {
     trap - INT TERM EXIT
 
     if [[ -z "$PLAYER_PID" && -z "$CURL_PID" && ! -S "$VLC_SOCK" && ! -S "$MPV_SOCK" ]]; then
-        rm -f "$FIFO_PATH" "$VLC_SOCK" "$MPV_SOCK" "$LOG_FILE" "$STATUS_FILE" "$STATUS_RAW" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" 2>/dev/null
+        rm -f "$FIFO_PATH" "$VLC_SOCK" "$MPV_SOCK" "$LOG_FILE" "$PLAYER_LOG" "$STATUS_FILE" "${STATUS_FILE}.tmp" "$STATUS_RAW" "${STATUS_RAW}.tmp" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" 2>/dev/null
         tput cnorm 2>/dev/null
         exit "$rc"
     fi
@@ -351,7 +355,7 @@ cleanup() {
     exec 3>&- 2>/dev/null
 
     # 5. 清理管道文件、套接字、状态缓存与临时日志
-    rm -f "$FIFO_PATH" "$VLC_SOCK" "$MPV_SOCK" "$LOG_FILE" "$STATUS_FILE" "$STATUS_RAW" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" 2>/dev/null
+    rm -f "$FIFO_PATH" "$VLC_SOCK" "$MPV_SOCK" "$LOG_FILE" "$PLAYER_LOG" "$STATUS_FILE" "${STATUS_FILE}.tmp" "$STATUS_RAW" "${STATUS_RAW}.tmp" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" 2>/dev/null
 
     # 6. 恢复终端光标
     tput cnorm 2>/dev/null
@@ -799,11 +803,11 @@ CHANNEL_LISTENERS=()
 CHANNELS_FROM_FALLBACK=0
 
 fetch_channels() {
-    curl -sS --connect-timeout 3 --max-time 4 $IP_FLAG "$API_CHANNELS_URL" > "$CHANNELS_RAW" 2>/dev/null &
+    curl -f -sS --connect-timeout 5 --max-time 10 $IP_FLAG "$API_CHANNELS_URL" </dev/null > "$CHANNELS_RAW" 2>/dev/null &
     local pid_ch=$!
-    curl -sS --connect-timeout 3 --max-time 4 $IP_FLAG "$API_STATIONS_URL" > "$STATIONS_RAW" 2>/dev/null &
+    curl -f -sS --connect-timeout 5 --max-time 10 $IP_FLAG "$API_STATIONS_URL" </dev/null > "$STATIONS_RAW" 2>/dev/null &
     local pid_st=$!
-    curl -sS --connect-timeout 3 --max-time 4 $IP_FLAG "$API_ANNOUNCEMENTS_URL" > "$ANNOUNCEMENTS_RAW" 2>/dev/null &
+    curl -f -sS --connect-timeout 5 --max-time 10 $IP_FLAG "$API_ANNOUNCEMENTS_URL" </dev/null > "$ANNOUNCEMENTS_RAW" 2>/dev/null &
     local pid_ann=$!
     wait "$pid_ch" 2>/dev/null
     wait "$pid_st" 2>/dev/null
@@ -1070,8 +1074,8 @@ curl_fetcher() {
     while true; do
         local start_time=$(date +%s)
 
-        # 启动 curl 拉流
-        curl -sS -L -N --connect-timeout 10 $IP_FLAG "$STREAM_URL" >&3 2>>"$LOG_FILE"
+        # 启动 curl 拉流（-f 避免将 5xx/4xx 错误页写入管道；--speed-limit/--speed-time 检测假死断流）
+        curl -f -sS -L -N --connect-timeout 10 --speed-limit 1 --speed-time 15 $IP_FLAG "$STREAM_URL" >&3 2>>"$LOG_FILE"
         local exit_code=$?
 
         # 若收到退出信号则退出守护循环
@@ -1099,7 +1103,7 @@ curl_fetcher() {
     done
 }
 
-curl_fetcher &
+curl_fetcher </dev/null &
 CURL_PID=$!
 
 # ----------------- 6. 启动播放引擎并挂载 UNIX 控制套接字与可选 MPRIS -----------------
@@ -1152,28 +1156,16 @@ detect_mpris_player() {
 
 # MPRIS 使用当前用户的会话总线；缺少工具、插件/模块或总线时显式关闭
 ENABLE_MPRIS=0
+VLC_MPRIS_ARGS=("--no-dbus")
+MPV_MPRIS_ARGS=()
 if [[ "$PLAYER_BACKEND" == "vlc" ]]; then
-    VLC_MPRIS_ARGS=("--no-dbus")
     if dbus_session_available &&
        "$VLC_BIN" --list 2>/dev/null | grep -q '^[[:space:]]*dbus[[:space:]]'; then
         ENABLE_MPRIS=1
         # VLC 在 Linux 下默认会自动加载一次 dbus 模块，切勿再传 --control dbus 或 oldrc:dbus，否则会导致注册两份 MPRIS 服务
         VLC_MPRIS_ARGS=()
     fi
-
-    # 注意：VLC 3.x 下旧版 RC 接口名为 oldrc，且需要 --rc-fake-tty 避免无输入时退出
-    "$VLC_BIN" -q -I dummy \
-         --no-one-instance \
-         "${VLC_MPRIS_ARGS[@]}" \
-         --extraintf oldrc \
-         --rc-unix "$VLC_SOCK" \
-         --rc-fake-tty \
-         --no-video \
-         --meta-title "THMR 东方音乐电台" \
-         "$FIFO_PATH" >/dev/null 2>&1 &
-    PLAYER_PID=$!
 else
-    MPV_MPRIS_ARGS=()
     if dbus_session_available; then
         MPV_MPRIS_SO=$(find_mpv_mpris_plugin 2>/dev/null || true)
         if [[ -n "$MPV_MPRIS_SO" ]]; then
@@ -1181,36 +1173,18 @@ else
             MPV_MPRIS_ARGS=("--script=${MPV_MPRIS_SO}")
         fi
     fi
-
-    # 使用 --no-config + --load-scripts=no 隔离用户个人配置，仅按需显式加载 mpris.so
-    mpv --no-config \
-        --no-terminal \
-        --really-quiet \
-        --no-video \
-        --load-scripts=no \
-        "${MPV_MPRIS_ARGS[@]}" \
-        --input-ipc-server="$MPV_SOCK" \
-        --force-media-title="THMR 东方音乐电台" \
-        "$FIFO_PATH" >/dev/null 2>&1 &
-    PLAYER_PID=$!
 fi
 
-# 等待套接字文件生成
-for ((i = 0; i < 30; i++)); do
-    [[ -S "$PLAYER_SOCK" ]] && break
-    kill -0 "$PLAYER_PID" 2>/dev/null || break
-    sleep 0.1
-done
-
-if [[ ! -S "$PLAYER_SOCK" ]]; then
-    echo -e "\n\033[1;31m[错误] 播放引擎 (${PLAYER_BACKEND}) 控制套接字创建失败！\033[0m"
-    cleanup 1
-fi
-
-# 播放器 D-Bus 名称可能已被其他实例占用，按进程 ID 确认本次启动的实例
-if [[ $ENABLE_MPRIS -eq 1 ]]; then
-    detect_mpris_player "$PLAYER_PID" "$PLAYER_BACKEND" || true
-fi
+resolve_initial_volume() {
+    local v="${THMR_VOLUME:-30}"
+    if [[ ! "$v" =~ ^[0-9]+$ ]]; then
+        v=30
+    fi
+    [[ "$v" -lt 0 ]] && v=0
+    [[ "$v" -gt 100 ]] && v=100
+    INIT_VOL="$v"
+}
+resolve_initial_volume
 
 # VLC 控制套接字函数（兼容 openbsd-netcat 与 socat）
 send_vlc() {
@@ -1221,6 +1195,71 @@ send_vlc() {
         echo "$cmd" | nc -U "$VLC_SOCK" >/dev/null 2>&1
     fi
 }
+
+start_player() {
+    rm -f "$PLAYER_SOCK"
+    MPRIS_PLAYER=""
+    PLAYER_PID=""
+
+    if [[ "$PLAYER_BACKEND" == "vlc" ]]; then
+        # 注意：VLC 3.x 下旧版 RC 接口名为 oldrc，且需要 --rc-fake-tty 避免无输入时退出
+        "$VLC_BIN" -q -I dummy \
+             --no-one-instance \
+             "${VLC_MPRIS_ARGS[@]}" \
+             --extraintf oldrc \
+             --rc-unix "$VLC_SOCK" \
+             --rc-fake-tty \
+             --no-video \
+             --meta-title "THMR 东方音乐电台" \
+             "$FIFO_PATH" </dev/null >/dev/null 2>>"$PLAYER_LOG" &
+        PLAYER_PID=$!
+    else
+        # 使用 --no-config + --load-scripts=no 隔离用户配置；--demuxer-lavf-format=mp3 + --demuxer-max-back-bytes=0 禁用回退缓存（避免循环旧音频），不传 --loop-file/--idle 交由守护循环重启
+        mpv --no-config \
+            --no-terminal \
+            --msg-level=all=error \
+            --no-video \
+            --load-scripts=no \
+            --volume="$INIT_VOL" \
+            --demuxer=lavf \
+            --demuxer-lavf-format=mp3 \
+            --demuxer-max-back-bytes=0 \
+            --demuxer-max-bytes=2MiB \
+            "${MPV_MPRIS_ARGS[@]}" \
+            --input-ipc-server="$MPV_SOCK" \
+            --force-media-title="THMR 东方音乐电台" \
+            "$FIFO_PATH" </dev/null >/dev/null 2>>"$PLAYER_LOG" &
+        PLAYER_PID=$!
+    fi
+
+    # 等待套接字文件生成
+    local i
+    for ((i = 0; i < 30; i++)); do
+        [[ -S "$PLAYER_SOCK" ]] && break
+        kill -0 "$PLAYER_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+
+    if [[ ! -S "$PLAYER_SOCK" ]]; then
+        return 1
+    fi
+
+    if [[ "$PLAYER_BACKEND" == "vlc" ]]; then
+        send_vlc "volume $(( (INIT_VOL * 256 + 50) / 100 ))"
+    fi
+
+    # 播放器 D-Bus 名称可能已被其他实例占用，按进程 ID 确认本次启动的实例
+    if [[ $ENABLE_MPRIS -eq 1 ]]; then
+        detect_mpris_player "$PLAYER_PID" "$PLAYER_BACKEND" || true
+    fi
+    return 0
+}
+
+if ! start_player; then
+    echo -e "\n\033[1;31m[错误] 播放引擎 (${PLAYER_BACKEND}) 控制套接字创建失败！\033[0m"
+    [[ -s "$PLAYER_LOG" ]] && cat "$PLAYER_LOG" 2>/dev/null
+    cleanup 1
+fi
 
 send_vlc_and_get_vol() {
     local cmd="$1"
@@ -1242,7 +1281,7 @@ send_vlc_and_get_vol() {
 send_mpv() {
     local json_cmd="$1"
     if command -v socat >/dev/null 2>&1; then
-        printf '%s\n' "$json_cmd" | socat -t 0.08 - UNIX-CONNECT:"$MPV_SOCK" >/dev/null 2>&1
+        printf '%s\n' "$json_cmd" | socat -T 0.5 -t 0.08 - UNIX-CONNECT:"$MPV_SOCK" >/dev/null 2>&1
     elif command -v nc >/dev/null 2>&1; then
         printf '%s\n' "$json_cmd" | nc -U "$MPV_SOCK" >/dev/null 2>&1
     fi
@@ -1285,7 +1324,7 @@ send_mpv_and_get_vol() {
     add_cmd=$(printf '{"command":["add","volume",%s]}' "$delta")
     if command -v socat >/dev/null 2>&1; then
         local out
-        out=$(printf '%s\n{"command":["get_property","volume"],"request_id":42}\n' "$add_cmd" | socat -t 0.1 - UNIX-CONNECT:"$MPV_SOCK" 2>/dev/null)
+        out=$(printf '%s\n{"command":["get_property","volume"],"request_id":42}\n' "$add_cmd" | socat -T 0.5 -t 0.1 - UNIX-CONNECT:"$MPV_SOCK" 2>/dev/null)
         if parse_mpv_vol_response "$out" 42; then
             return 0
         fi
@@ -1568,25 +1607,48 @@ show_history() {
     render_main_header
 }
 
+fetch_status_once() {
+    local tmp_raw="${STATUS_RAW}.tmp"
+    if curl -f -sS --connect-timeout 5 --max-time 10 $IP_FLAG "$API_STATUS_URL" > "$tmp_raw" 2>/dev/null; then
+        mv -f "$tmp_raw" "$STATUS_RAW" 2>/dev/null
+        return 0
+    fi
+    if [[ -n "$IP_FLAG" ]] && curl -f -sS --connect-timeout 5 --max-time 8 "$API_STATUS_URL" > "$tmp_raw" 2>/dev/null; then
+        mv -f "$tmp_raw" "$STATUS_RAW" 2>/dev/null
+        return 0
+    fi
+    if [[ "$SOURCE_HOST" != "$API_BASE" ]]; then
+        local alt_url="${SOURCE_HOST}/api/stations/${STATION_ID}/status"
+        if curl -f -sS --connect-timeout 5 --max-time 8 $IP_FLAG "$alt_url" > "$tmp_raw" 2>/dev/null; then
+            mv -f "$tmp_raw" "$STATUS_RAW" 2>/dev/null
+            return 0
+        fi
+    fi
+    rm -f "$tmp_raw" 2>/dev/null
+    return 1
+}
+
 status_fetcher() {
     while true; do
-        if curl -sS --max-time 4 $IP_FLAG "$API_STATUS_URL" > "$STATUS_RAW" 2>/dev/null; then
+        if fetch_status_once; then
             local parsed
             parsed=$(parse_status_json "$STATUS_RAW")
             if [[ -n "$parsed" ]]; then
-                echo "$parsed" > "$STATUS_FILE"
+                printf '%s\n' "$parsed" > "${STATUS_FILE}.tmp" && mv -f "${STATUS_FILE}.tmp" "$STATUS_FILE" 2>/dev/null
             fi
         fi
         sleep 5
     done
 }
-status_fetcher &
+status_fetcher </dev/null &
 STATUS_FETCHER_PID=$!
 
 # ----------------- 8. 前台热键监听与实时进度刷新循环 -----------------
 SHOW_VOL_UNTIL=0
 IS_PAUSED=0
 IS_MUTED=0
+PLAYER_FAIL_COUNT=0
+PLAYER_LAST_START=$(date +%s)
 
 while true; do
     # 检查 curl 守护进程状态
@@ -1596,10 +1658,40 @@ while true; do
         break
     fi
 
-    # 检查播放进程状态
-    if ! kill -0 "$PLAYER_PID" 2>/dev/null; then
-        echo -e "\n\033[1;33m[$(date '+%H:%M:%S')] 播放进程 (${PLAYER_BACKEND}) 已退出，正在结束播放。\033[0m"
-        break
+    # 检查播放进程状态（若 curl 守护进程仍在运行则自动重启播放器，避免弱网/断流直接退出）
+    if [[ -z "$PLAYER_PID" ]] || ! kill -0 "$PLAYER_PID" 2>/dev/null; then
+        now_s=$(date +%s)
+        if [[ $((now_s - PLAYER_LAST_START)) -ge 10 ]]; then
+            PLAYER_FAIL_COUNT=1
+        else
+            ((PLAYER_FAIL_COUNT++))
+        fi
+
+        if [[ $PLAYER_FAIL_COUNT -gt 5 ]]; then
+            echo -e "\n\033[1;31m[$(date '+%H:%M:%S')] 播放进程 (${PLAYER_BACKEND}) 连续异常退出达上限 (5/5)，停止重试。\033[0m"
+            [[ -s "$PLAYER_LOG" ]] && tail -n 10 "$PLAYER_LOG" 2>/dev/null
+            break
+        fi
+
+        echo -ne "\r\033[K\033[1;33m[$(date '+%H:%M:%S')] 播放进程 (${PLAYER_BACKEND}) 意外断开，2秒后尝试自动重启 (${PLAYER_FAIL_COUNT}/5)...\033[0m"
+        sleep 2
+        kill -0 "$CURL_PID" 2>/dev/null || continue
+        PLAYER_LAST_START=$(date +%s)
+        if start_player; then
+            IS_PAUSED=0
+            IS_MUTED=0
+            if [[ "$PLAYER_BACKEND" == "mpv" && -n "$MPRIS_PLAYER" && -n "$CUR_TITLE" ]]; then
+                if [[ -n "$CUR_ARTIST" && "$CUR_ARTIST" != "未知艺术家" ]]; then
+                    mpv_set_media_title "${CUR_ARTIST} - ${CUR_TITLE}"
+                else
+                    mpv_set_media_title "${CUR_TITLE}"
+                fi
+            fi
+        else
+            [[ -n "$PLAYER_PID" ]] && kill -9 "$PLAYER_PID" 2>/dev/null || true
+            PLAYER_PID=""
+        fi
+        continue
     fi
 
     # 监听用户按键（免回车，1秒超时以便轮询子进程存活与刷新进度）

@@ -49,7 +49,7 @@ ACCOUNT_API_BASE="https://thmr.yunmoan.cn"
 API_CHANNELS_URL="${ACCOUNT_API_BASE}/api/channels"
 API_STATIONS_URL="${API_BASE}/api/stations"
 API_ANNOUNCEMENTS_URL="${ACCOUNT_API_BASE}/api/announcements"
-PLAYER_VERSION="1.2.0"
+PLAYER_VERSION="1.2.1"
 CACHE_DIR="$HOME/.cache/thmr-cli"
 SWIFT_BIN="$CACHE_DIR/thmr-player-macos-v${PLAYER_VERSION}"
 CTRL_SOCK="/tmp/thmr_ctrl_${UID}.sock"
@@ -62,6 +62,13 @@ CHANNELS_RAW=$(mktemp /tmp/thmr_channels.XXXXXX)
 STATIONS_RAW=$(mktemp /tmp/thmr_stations.XXXXXX)
 ANNOUNCEMENTS_RAW=$(mktemp /tmp/thmr_announcements.XXXXXX)
 THMR_STREAM_TOKEN="${THMR_STREAM_TOKEN:-}"
+THMR_VOLUME="${THMR_VOLUME:-30}"
+INIT_VOL=30
+if [[ "$THMR_VOLUME" =~ ^[0-9]+$ ]]; then
+    INIT_VOL="$THMR_VOLUME"
+    [[ "$INIT_VOL" -lt 0 ]] && INIT_VOL=0
+    [[ "$INIT_VOL" -gt 100 ]] && INIT_VOL=100
+fi
 
 PLAYER_BACKEND=""   # "native" 或 "vlc"
 VLC_BIN=""
@@ -199,11 +206,11 @@ final class RadioPlayer {
     private var lastPlayTimestamp: Date = Date()
     private var isReconnecting = false
     
-    init(url: URL, socketPath: String) {
+    init(url: URL, socketPath: String, initialVolume: Float = 0.3) {
         self.streamUrl = url
         self.socketPath = socketPath
         self.player = AVPlayer(url: url)
-        self.player.volume = 0.8
+        self.player.volume = min(1.0, max(0.0, initialVolume))
         
         setupNotifications()
     }
@@ -400,11 +407,12 @@ final class RadioPlayer {
 
 guard CommandLine.arguments.count > 2,
       let url = URL(string: CommandLine.arguments[1]) else {
-    fputs("Usage: player <stream_url> <socket_path>\n", stderr)
+    fputs("Usage: player <stream_url> <socket_path> [initial_volume]\n", stderr)
     exit(1)
 }
 
-let player = RadioPlayer(url: url, socketPath: CommandLine.arguments[2])
+let initVol: Float = (CommandLine.arguments.count > 3 ? Float(CommandLine.arguments[3]) : nil) ?? 0.3
+let player = RadioPlayer(url: url, socketPath: CommandLine.arguments[2], initialVolume: initVol)
 player.start()
 RunLoop.main.run()
 EOF
@@ -428,7 +436,7 @@ cleanup() {
 
     # 若未进入播放流程（如 --help 或参数验证退出），静默清理后退出
     if [[ -z "$PLAYER_PID" && -z "$CURL_PID" && ! -S "$CTRL_SOCK" ]]; then
-        rm -f "$CTRL_SOCK" "$FIFO_PATH" "$LOG_FILE" "$STATUS_FILE" "$STATUS_RAW" "$STATUS_SCRIPT" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" 2>/dev/null
+        rm -f "$CTRL_SOCK" "$FIFO_PATH" "$LOG_FILE" "$STATUS_FILE" "${STATUS_FILE}.tmp" "$STATUS_RAW" "${STATUS_RAW}.tmp" "$STATUS_SCRIPT" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" 2>/dev/null
         tput cnorm 2>/dev/null
         exit "$rc"
     fi
@@ -460,7 +468,7 @@ cleanup() {
     exec 3>&- 2>/dev/null
 
     # 5. 彻底清理临时文件与套接字
-    rm -f "$CTRL_SOCK" "$FIFO_PATH" "$LOG_FILE" "$STATUS_FILE" "$STATUS_RAW" "$STATUS_SCRIPT" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" 2>/dev/null
+    rm -f "$CTRL_SOCK" "$FIFO_PATH" "$LOG_FILE" "$STATUS_FILE" "${STATUS_FILE}.tmp" "$STATUS_RAW" "${STATUS_RAW}.tmp" "$STATUS_SCRIPT" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" 2>/dev/null
 
     # 6. 恢复终端光标
     tput cnorm 2>/dev/null
@@ -488,6 +496,7 @@ if [[ "$1" == "-h" || "$1" == "--help" ]]; then
     echo "环境变量:"
     echo "  THMR_ENGINE=native|vlc    指定播放引擎 (默认优先原生 AVPlayer，其次 VLC)"
     echo "  THMR_STREAM_TOKEN=<token> 流鉴权令牌 (仅当所选频道开启 streamAuth 时需要)"
+    echo "  THMR_VOLUME=<0-100>       初始播放音量百分比 (默认 30)"
     exit 0
 fi
 
@@ -778,11 +787,11 @@ CHANNEL_LISTENERS=()
 CHANNELS_FROM_FALLBACK=0
 
 fetch_channels() {
-    curl -sS --connect-timeout 3 --max-time 4 $IP_FLAG "$API_CHANNELS_URL" > "$CHANNELS_RAW" 2>/dev/null &
+    curl -f -sS --connect-timeout 5 --max-time 10 $IP_FLAG "$API_CHANNELS_URL" </dev/null > "$CHANNELS_RAW" 2>/dev/null &
     local pid_ch=$!
-    curl -sS --connect-timeout 3 --max-time 4 $IP_FLAG "$API_STATIONS_URL" > "$STATIONS_RAW" 2>/dev/null &
+    curl -f -sS --connect-timeout 5 --max-time 10 $IP_FLAG "$API_STATIONS_URL" </dev/null > "$STATIONS_RAW" 2>/dev/null &
     local pid_st=$!
-    curl -sS --connect-timeout 3 --max-time 4 $IP_FLAG "$API_ANNOUNCEMENTS_URL" > "$ANNOUNCEMENTS_RAW" 2>/dev/null &
+    curl -f -sS --connect-timeout 5 --max-time 10 $IP_FLAG "$API_ANNOUNCEMENTS_URL" </dev/null > "$ANNOUNCEMENTS_RAW" 2>/dev/null &
     local pid_ann=$!
     wait "$pid_ch" 2>/dev/null
     wait "$pid_st" 2>/dev/null
@@ -1291,7 +1300,8 @@ if [[ "$PLAYER_BACKEND" == "native" ]]; then
     ensure_native_player
     echo -ne "\r\033[K\033[1;34m[$(date '+%H:%M:%S')] 正在通过原生 AVPlayer 连接音频流...\033[0m"
 
-    "$SWIFT_BIN" "$STREAM_URL" "$CTRL_SOCK" >"$LOG_FILE" 2>&1 &
+    init_vol_float=$(awk "BEGIN {printf \"%.2f\", $INIT_VOL / 100}")
+    "$SWIFT_BIN" "$STREAM_URL" "$CTRL_SOCK" "$init_vol_float" >"$LOG_FILE" 2>&1 &
     PLAYER_PID=$!
 
 else
@@ -1305,7 +1315,7 @@ else
         local fail_count=0
         while true; do
             local start_time=$(date +%s)
-            curl -sS -L -N --connect-timeout 10 $IP_FLAG "$STREAM_URL" >&3 2>>"$LOG_FILE"
+            curl -f -sS -L -N --connect-timeout 10 --speed-limit 1 --speed-time 15 $IP_FLAG "$STREAM_URL" >&3 2>>"$LOG_FILE"
             local exit_code=$?
             [[ $exit_code -eq 130 || $exit_code -eq 143 || $exit_code -eq 137 ]] && break
             local end_time=$(date +%s)
@@ -1350,22 +1360,47 @@ if [[ ! -S "$CTRL_SOCK" ]]; then
     cleanup 1
 fi
 
+if [[ "$PLAYER_BACKEND" == "vlc" ]]; then
+    send_cmd "volume $(( (INIT_VOL * 256 + 50) / 100 ))" >/dev/null
+fi
+
 echo -ne "\r\033[K\033[1;32m[$(date '+%H:%M:%S')] 播放已就绪，正在获取当前曲目信息...\033[0m"
 
 # ----------------- 6. 启动后台曲目状态轮询进程 -----------------
+fetch_status_once() {
+    local tmp_raw="${STATUS_RAW}.tmp"
+    if curl -f -sS --connect-timeout 5 --max-time 10 $IP_FLAG "$API_STATUS_URL" > "$tmp_raw" 2>/dev/null; then
+        mv -f "$tmp_raw" "$STATUS_RAW" 2>/dev/null
+        return 0
+    fi
+    if [[ -n "$IP_FLAG" ]] && curl -f -sS --connect-timeout 5 --max-time 8 "$API_STATUS_URL" > "$tmp_raw" 2>/dev/null; then
+        mv -f "$tmp_raw" "$STATUS_RAW" 2>/dev/null
+        return 0
+    fi
+    if [[ "$SOURCE_HOST" != "$API_BASE" ]]; then
+        local alt_url="${SOURCE_HOST}/api/stations/${STATION_ID}/status"
+        if curl -f -sS --connect-timeout 5 --max-time 8 $IP_FLAG "$alt_url" > "$tmp_raw" 2>/dev/null; then
+            mv -f "$tmp_raw" "$STATUS_RAW" 2>/dev/null
+            return 0
+        fi
+    fi
+    rm -f "$tmp_raw" 2>/dev/null
+    return 1
+}
+
 status_fetcher() {
     while true; do
-        if curl -sS --max-time 4 $IP_FLAG "$API_STATUS_URL" > "$STATUS_RAW" 2>/dev/null; then
+        if fetch_status_once; then
             local parsed
             parsed=$(osascript -l JavaScript "$STATUS_SCRIPT" "$STATUS_RAW" 2>/dev/null)
             if [[ -n "$parsed" ]]; then
-                echo "$parsed" > "$STATUS_FILE"
+                printf '%s\n' "$parsed" > "${STATUS_FILE}.tmp" && mv -f "${STATUS_FILE}.tmp" "$STATUS_FILE" 2>/dev/null
             fi
         fi
         sleep 5
     done
 }
-status_fetcher &
+status_fetcher </dev/null &
 STATUS_FETCHER_PID=$!
 
 # ----------------- 7. 前台热键监听与实时进度刷新循环 -----------------
