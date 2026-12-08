@@ -175,8 +175,21 @@ detect_engine() {
 }
 
 # ----------------- 2. 编译并缓存 macOS 原生播放器 (方案1) -----------------
+# 清理同一缓存目录下残留的旧版本原生播放器二进制文件（仅在当前版本已就绪时执行）
+cleanup_old_native_players() {
+    [[ -x "$SWIFT_BIN" && -d "$CACHE_DIR" ]] || return 0
+    local old_bin
+    for old_bin in "${CACHE_DIR}/thmr-player-macos" "${CACHE_DIR}"/thmr-player-macos-v*; do
+        [[ ( -f "$old_bin" || -L "$old_bin" ) && "$old_bin" != "$SWIFT_BIN" ]] || continue
+        rm -f "$old_bin" 2>/dev/null
+    done
+}
+
 ensure_native_player() {
-    [[ -x "$SWIFT_BIN" ]] && return 0
+    if [[ -x "$SWIFT_BIN" ]]; then
+        cleanup_old_native_players
+        return 0
+    fi
 
     mkdir -p "$CACHE_DIR"
     local swift_src="$CACHE_DIR/player.swift"
@@ -420,7 +433,9 @@ EOF
     if swiftc -O "$swift_src" -o "$SWIFT_BIN" >/dev/null 2>&1; then
         echo -e "\033[1;32m[$(date '+%H:%M:%S')] 原生引擎就绪完成 (缓存于 $SWIFT_BIN)\033[0m"
         rm -f "$swift_src"
+        cleanup_old_native_players
     else
+        rm -f "$swift_src"
         echo -e "\033[1;31m[错误] 原生引擎编译失败，请检查 swiftc 环境。\033[0m"
         exit 1
     fi
