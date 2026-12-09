@@ -1261,8 +1261,9 @@ handle_feedback() {
     local token_hdr=()
     [[ -n "$THMR_STREAM_TOKEN" ]] && token_hdr=(-H "X-Stream-Token: ${THMR_STREAM_TOKEN}")
 
+    # 反馈请求固定走账号/主站域名 thmr.yunmoan.cn，且始终使用系统 DNS 自动解析
     local resp
-    resp=$(curl -sS --max-time 8 $IP_FLAG -X POST "${API_BASE}/api/stations/${STATION_ID}/feedback" \
+    resp=$(curl -sS --connect-timeout 5 --max-time 10 -X POST "${ACCOUNT_API_BASE}/api/stations/${STATION_ID}/feedback" \
         -H "Content-Type: application/json" \
         "${token_hdr[@]}" \
         -d "$payload" 2>/dev/null)
