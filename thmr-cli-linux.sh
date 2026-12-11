@@ -40,22 +40,22 @@ if [[ $EUID -eq 0 ]]; then
 fi
 
 if [[ "$1" == "-h" || "$1" == "--help" ]]; then
-    echo "用法: $0 [频道序号或ID] [音频源 1/2/3] [码率序号或ID] [网络协议 1/2/3] [ESA自定义CDN地址]"
+    echo "用法: $0 [频道序号或ID] [音频源 1/2/3] [码率序号或ID] [网络协议 1/2/3] [自定义CDN地址]"
     echo "  频道:   启动时自动从服务端拉取最新启用频道 (支持传序号 1..N 或频道 ID 如 touhou)"
     echo "  音频源: 1 = 国内音频源 (默认), 2 = 国际音频源, 3 = 阿里 ESA 节点"
     echo "  码率:   按所选频道可用码率动态列表 (默认 1 = 最高音质，通常 1=320k, 2=128k, 3=96k)"
     echo "  协议:   1 = 强制 IPv4, 2 = 强制 IPv6, 3 = 自动双栈 (默认)"
-    echo "  ESA节点: 可选，当选择音频源 3 (esa.radio.yunmoan.cn) 时指定自定义 CDN IP/域名 (不传则默认系统 DNS)"
+    echo "  CDN地址: 可选，为所选音频源手动指定 CDN 节点 IP/域名 (支持 :端口，不传则系统 DNS)"
     echo "示例:"
     echo "  $0                # 全交互式引导启动"
     echo "  $0 1 1 1 3        # 第1个频道 + 国内源 + 最高音质 + 自动双栈 (快速启动)"
     echo "  $0 touhou-curated 1 128k 3  # 按频道 ID 与码率 ID 直接启动"
-    echo "  $0 1 3 1 3 1.2.3.4          # 使用阿里 ESA 节点并指定自定义 CDN IP"
+    echo "  $0 1 1 1 3 2408:874c:0:74:70::21  # 国内源手动指定某颗 IPv6 节点"
     echo "环境变量:"
     echo "  THMR_ENGINE=auto|vlc|mpv    指定播放引擎 (默认 auto: 优先已安装的 vlc，否则自动使用 mpv)"
     echo "  THMR_STREAM_TOKEN=<token>   流鉴权令牌 (仅当所选频道开启 streamAuth 时需要)"
     echo "  THMR_VOLUME=<0-100>         初始播放音量百分比 (默认 30)"
-    echo "  THMR_ESA_CDN=<IP或域名>     阿里 ESA 节点自定义 CDN 地址 (默认留空使用系统 DNS)"
+    echo "  THMR_CDN_ADDR=<IP或域名>    为所选音频源指定自定义 CDN 地址 (兼容旧变量 THMR_ESA_CDN)"
     exit 0
 fi
 
@@ -82,10 +82,13 @@ MAIN_PID=$$
 THMR_ENGINE="${THMR_ENGINE:-auto}"
 THMR_STREAM_TOKEN="${THMR_STREAM_TOKEN:-}"
 THMR_VOLUME="${THMR_VOLUME:-30}"
+THMR_CDN_ADDR="${THMR_CDN_ADDR:-}"
 THMR_ESA_CDN="${THMR_ESA_CDN:-}"
 INIT_VOL=30
 CURL_CDN_ARGS=()
 ESA_CDN_DISPLAY=""
+CUSTOM_CDN_DISPLAY=""
+SOURCE_HOSTNAME=""
 PLAYER_BACKEND=""
 VLC_BIN=""
 CURL_PID=""
@@ -769,15 +772,17 @@ parse_custom_cdn_target() {
 
 apply_custom_cdn_target() {
     local input="$1"
+    local target_host="${2:-${SOURCE_HOSTNAME:-esa.radio.yunmoan.cn}}"
     local parsed="" cdn_host="" cdn_port=""
     parsed=$(parse_custom_cdn_target "$input") || return 1
     IFS=$'\x1f' read -r cdn_host cdn_port <<< "$parsed"
-    CURL_CDN_ARGS=("--connect-to" "esa.radio.yunmoan.cn:443:${cdn_host}:${cdn_port}")
+    CURL_CDN_ARGS=("--connect-to" "${target_host}:443:${cdn_host}:${cdn_port}")
     if [[ "$cdn_port" == "443" ]]; then
-        ESA_CDN_DISPLAY="$cdn_host"
+        CUSTOM_CDN_DISPLAY="$cdn_host"
     else
-        ESA_CDN_DISPLAY="${cdn_host}:${cdn_port}"
+        CUSTOM_CDN_DISPLAY="${cdn_host}:${cdn_port}"
     fi
+    ESA_CDN_DISPLAY="$CUSTOM_CDN_DISPLAY"
     return 0
 }
 
@@ -837,7 +842,7 @@ if [[ $# -ge 5 ]]; then
     SOURCE_CHOICE="$2"
     BITRATE_CHOICE="$3"
     USER_CHOICE="$4"
-    THMR_ESA_CDN="$5"
+    THMR_CDN_ADDR="$5"
     resolve_ip_flag "$USER_CHOICE"
 elif [[ $# -ge 4 ]]; then
     CHANNEL_CHOICE="$1"
@@ -1002,49 +1007,57 @@ fi
 case "$SOURCE_CHOICE" in
     2|yunmoan|radio.yunmoan.cn)
         SOURCE_HOST="https://radio.yunmoan.cn"
-        SOURCE_NAME="国际音频源 (yunmoan.cn)"
+        SOURCE_BASE_NAME="国际音频源"
         ;;
     3|esa|ESA|esa.radio.yunmoan.cn)
         SOURCE_HOST="https://esa.radio.yunmoan.cn"
-        SOURCE_NAME="阿里 ESA 节点 (esa.radio.yunmoan.cn)"
-        if [[ -n "$THMR_ESA_CDN" ]]; then
-            if apply_custom_cdn_target "$THMR_ESA_CDN"; then
-                SOURCE_NAME="阿里 ESA 节点 (esa.radio.yunmoan.cn → ${ESA_CDN_DISPLAY})"
-            else
-                echo -e "\n\033[1;31m[错误] 自定义 ESA CDN 地址无效: ${THMR_ESA_CDN}\033[0m" >&2
-                exit 1
-            fi
-        elif [[ $INTERACTIVE_SOURCE_PROMPT -eq 1 ]]; then
-            echo "--------------------------------------------------"
-            echo "检测到已选择阿里 ESA 节点，请选择 CDN 解析方式："
-            echo "  1) 默认不自定义 (使用系统 DNS 自动解析默认 CDN IP)"
-            echo "  2) 手动指定特定的 CDN IP (或优选域名，保留 Host/SNI)"
-            echo "--------------------------------------------------"
-            cdn_mode=""
-            read_prompt "请输入选项 [1/2，直接回车默认选 1]: " cdn_mode 1
-            if [[ "$cdn_mode" == "2" ]]; then
-                while true; do
-                    custom_cdn_input=""
-                    read_prompt "请输入 CDN 节点 IP 或域名 (如 1.2.3.4 / [2408::1]，留空回退系统 DNS): " custom_cdn_input ""
-                    if [[ -z "$custom_cdn_input" ]]; then
-                        echo -e "\033[1;33m[提示] 未输入地址，使用系统 DNS 自动解析。\033[0m"
-                        break
-                    fi
-                    if apply_custom_cdn_target "$custom_cdn_input"; then
-                        SOURCE_NAME="阿里 ESA 节点 (esa.radio.yunmoan.cn → ${ESA_CDN_DISPLAY})"
-                        break
-                    else
-                        echo -e "\033[1;31m[错误] 地址格式无效，请重新输入合法的 IPv4 / IPv6 或域名。\033[0m"
-                    fi
-                done
-            fi
-        fi
+        SOURCE_BASE_NAME="阿里 ESA 节点"
         ;;
     *)
         SOURCE_HOST="https://radio.zyghit.cn"
-        SOURCE_NAME="国内音频源 (zyghit.cn)"
+        SOURCE_BASE_NAME="国内音频源"
         ;;
 esac
+
+SOURCE_HOSTNAME="${SOURCE_HOST#https://}"
+SOURCE_NAME="${SOURCE_BASE_NAME} (${SOURCE_HOSTNAME})"
+effective_cdn="$THMR_CDN_ADDR"
+if [[ -z "$effective_cdn" && "$SOURCE_HOSTNAME" == "esa.radio.yunmoan.cn" ]]; then
+    effective_cdn="$THMR_ESA_CDN"
+fi
+
+if [[ -n "$effective_cdn" ]]; then
+    if apply_custom_cdn_target "$effective_cdn" "$SOURCE_HOSTNAME"; then
+        SOURCE_NAME="${SOURCE_BASE_NAME} (${SOURCE_HOSTNAME} → ${CUSTOM_CDN_DISPLAY})"
+    else
+        echo -e "\n\033[1;31m[错误] 自定义 CDN 地址无效 (${SOURCE_HOSTNAME}): ${effective_cdn}\033[0m" >&2
+        exit 1
+    fi
+elif [[ $INTERACTIVE_SOURCE_PROMPT -eq 1 ]]; then
+    echo "--------------------------------------------------"
+    echo "已选择 ${SOURCE_BASE_NAME} (${SOURCE_HOSTNAME})，请选择 CDN 解析方式："
+    echo "  1) 默认不自定义 (使用系统 DNS 自动解析默认节点 IP)"
+    echo "  2) 手动指定特定的 CDN IP (或优选域名，保留 ${SOURCE_HOSTNAME} 的 Host/SNI)"
+    echo "--------------------------------------------------"
+    cdn_mode=""
+    read_prompt "请输入选项 [1/2，直接回车默认选 1]: " cdn_mode 1
+    if [[ "$cdn_mode" == "2" ]]; then
+        while true; do
+            custom_cdn_input=""
+            read_prompt "请输入 CDN 节点 IP 或域名 (如 1.2.3.4 / [2408::1]，留空回退系统 DNS): " custom_cdn_input ""
+            if [[ -z "$custom_cdn_input" ]]; then
+                echo -e "\033[1;33m[提示] 未输入地址，使用系统 DNS 自动解析。\033[0m"
+                break
+            fi
+            if apply_custom_cdn_target "$custom_cdn_input" "$SOURCE_HOSTNAME"; then
+                SOURCE_NAME="${SOURCE_BASE_NAME} (${SOURCE_HOSTNAME} → ${CUSTOM_CDN_DISPLAY})"
+                break
+            else
+                echo -e "\033[1;31m[错误] 地址格式无效，请重新输入合法的 IPv4 / IPv6 或域名。\033[0m"
+            fi
+        done
+    fi
+fi
 
 PROFILE_IDS=()
 PROFILE_NAMES=()
@@ -1713,11 +1726,11 @@ show_history() {
 
 fetch_status_once() {
     local tmp_raw="${STATUS_RAW}.tmp"
-    if curl -f -sS --connect-timeout 5 --max-time 10 $IP_FLAG "$API_STATUS_URL" > "$tmp_raw" 2>/dev/null; then
+    if curl -f -sS --connect-timeout 5 --max-time 10 $IP_FLAG "${CURL_CDN_ARGS[@]}" "$API_STATUS_URL" > "$tmp_raw" 2>/dev/null; then
         mv -f "$tmp_raw" "$STATUS_RAW" 2>/dev/null
         return 0
     fi
-    if [[ -n "$IP_FLAG" ]] && curl -f -sS --connect-timeout 5 --max-time 8 "$API_STATUS_URL" > "$tmp_raw" 2>/dev/null; then
+    if [[ -n "$IP_FLAG" ]] && curl -f -sS --connect-timeout 5 --max-time 8 "${CURL_CDN_ARGS[@]}" "$API_STATUS_URL" > "$tmp_raw" 2>/dev/null; then
         mv -f "$tmp_raw" "$STATUS_RAW" 2>/dev/null
         return 0
     fi
