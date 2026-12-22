@@ -1261,52 +1261,114 @@ handle_feedback() {
         }
     ' "$fb_type" "$fb_contact" "$fb_msg" 2>/dev/null)
 
-    local token_hdr=()
-    [[ -n "$THMR_STREAM_TOKEN" ]] && token_hdr=(-H "X-Stream-Token: ${THMR_STREAM_TOKEN}")
-
-    # 反馈请求固定走账号/主站域名 thmr.yunmoan.cn，且始终使用系统 DNS 自动解析
-    local resp
-    resp=$(curl -sS --connect-timeout 5 --max-time 10 -X POST "${ACCOUNT_API_BASE}/api/stations/${STATION_ID}/feedback" \
-        -H "Content-Type: application/json" \
-        "${token_hdr[@]}" \
-        -d "$payload" 2>/dev/null)
-
-    local fb_result
-    fb_result=$(osascript -l JavaScript -e '
-        function run(argv) {
-            try {
-                var d = JSON.parse(argv[0]);
-                if (d.ok) {
-                    var count = d.feedbackCountForTrack || 1;
-                    var thresh = d.autoSkipThreshold || 5;
-                    var autoSkip = d.autoSkipRequested ? "1" : "0";
-                    return "OK\t" + (d.feedbackId || "") + "\t" + count + "\t" + thresh + "\t" + autoSkip;
-                } else {
-                    return "ERR\t" + (d.error || "未知错误");
+    FB_RESP_BODY="" FB_RESP_HTTP="000" FB_RESP_CURL_RC=0 FB_RESP_HOST="" FB_RESP_ERR=""
+    if post_feedback_with_fallback "$payload"; then
+        local fb_result
+        fb_result=$(osascript -l JavaScript -e '
+            function run(argv) {
+                try {
+                    var d = JSON.parse(argv[0]);
+                    if (d.ok) {
+                        var count = d.feedbackCountForTrack || 1;
+                        var thresh = d.autoSkipThreshold || 5;
+                        var autoSkip = d.autoSkipRequested ? "1" : "0";
+                        return "OK\t" + (d.feedbackId || "") + "\t" + count + "\t" + thresh + "\t" + autoSkip;
+                    } else {
+                        return "ERR\t" + (d.error || "未知错误");
+                    }
+                } catch(e) {
+                    return "ERR\t解析响应失败";
                 }
-            } catch(e) {
-                return "ERR\t解析响应失败";
             }
-        }
-    ' "$resp" 2>/dev/null)
+        ' "$FB_RESP_BODY" 2>/dev/null)
 
-    local res_status="" res_id="" res_count="" res_thresh="" res_skip=""
-    IFS=$'\t' read -r res_status res_id res_count res_thresh res_skip <<< "$fb_result"
+        local res_status="" res_id="" res_count="" res_thresh="" res_skip=""
+        IFS=$'\t' read -r res_status res_id res_count res_thresh res_skip <<< "$fb_result"
 
-    if [[ "$res_status" == "OK" ]]; then
-        echo -e "\033[1;32m[反馈提交成功] 反馈编号: $res_id\033[0m"
-        echo -e "当前曲目累计反馈数: \033[1;33m${res_count}/${res_thresh}\033[0m (达到 ${res_thresh} 条时服务端将自动切歌)"
-        if [[ "$res_skip" == "1" ]]; then
-            echo -e "\033[1;36m[提示] 该曲目累计反馈已触发阈值，服务端将自动跳过此曲！\033[0m"
+        if [[ "$res_status" == "OK" ]]; then
+            echo -e "\033[1;32m[反馈提交成功]\033[0m (节点: \033[1;36m${FB_RESP_HOST}\033[0m) 反馈编号: \033[1;32m${res_id}\033[0m"
+            echo -e "当前曲目累计反馈数: \033[1;33m${res_count}/${res_thresh}\033[0m (达到 ${res_thresh} 条时服务端将自动切歌)"
+            if [[ "$res_skip" == "1" ]]; then
+                echo -e "\033[1;36m[提示] 该曲目累计反馈已触发阈值，服务端将自动跳过此曲！\033[0m"
+            fi
+        else
+            echo -e "\033[1;31m[反馈提交失败] (HTTP=${FB_RESP_HTTP}, 节点: ${FB_RESP_HOST}) ${res_id:-$FB_RESP_BODY}\033[0m"
         fi
     else
-        echo -e "\033[1;31m[反馈提交失败] ${res_id:-$resp}\033[0m"
+        echo -e "\033[1;31m[反馈提交失败] ${FB_RESP_ERR}\033[0m"
     fi
 
     echo "--------------------------------------------------"
     echo -e "正在返回主播放界面..."
     sleep 2
     render_main_header
+}
+
+post_feedback_with_fallback() {
+    local payload="$1"
+    local token_hdr=()
+    [[ -n "$THMR_STREAM_TOKEN" ]] && token_hdr=(-H "X-Stream-Token: ${THMR_STREAM_TOKEN}")
+
+    # 优先走 thmr.yunmoan.cn；遇到网络错误/超时或 5xx（如 EdgeOne 522）时自动回退至 Radio 后端节点，均使用系统 DNS
+    local endpoints=(
+        "$ACCOUNT_API_BASE"
+        "https://radio.zyghit.cn"
+        "$API_BASE"
+    )
+
+    local resp_body_file
+    resp_body_file=$(mktemp /tmp/thmr_fb_resp.XXXXXX)
+    local last_err=""
+    local total_ep=${#endpoints[@]}
+    local i=0
+    local http_code="000"
+    local curl_rc=0
+
+    for ep in "${endpoints[@]}"; do
+        i=$((i + 1))
+        local host="${ep#https://}"
+        host="${host#http://}"
+        http_code="000"
+        curl_rc=0
+        : > "$resp_body_file"
+
+        http_code=$(curl -sS --connect-timeout 5 --max-time 10 \
+            -o "$resp_body_file" -w "%{http_code}" \
+            -X POST "${ep}/api/stations/${STATION_ID}/feedback" \
+            -H "Content-Type: application/json" \
+            "${token_hdr[@]}" \
+            -d "$payload" 2>/dev/null) || curl_rc=$?
+        [[ -z "$http_code" ]] && http_code="000"
+
+        # 2xx 成功或 4xx 业务层明确响应：不重试回退，避免重复提交
+        if [[ "$curl_rc" -eq 0 && "$http_code" =~ ^[24][0-9][0-9]$ ]]; then
+            FB_RESP_BODY=$(cat "$resp_body_file" 2>/dev/null)
+            rm -f "$resp_body_file" 2>/dev/null
+            FB_RESP_HTTP="$http_code"
+            FB_RESP_CURL_RC="$curl_rc"
+            FB_RESP_HOST="$host"
+            FB_RESP_ERR=""
+            return 0
+        fi
+
+        if [[ "$curl_rc" -ne 0 ]]; then
+            last_err="节点 ${host} 连接失败/超时 (curl=${curl_rc}, HTTP=${http_code})"
+        else
+            last_err="节点 ${host} 服务异常 (HTTP=${http_code})"
+        fi
+
+        if [[ $i -lt $total_ep ]]; then
+            echo -e "\033[1;33m[提示] ${last_err}，正在尝试备用节点...\033[0m"
+        fi
+    done
+
+    FB_RESP_BODY=$(cat "$resp_body_file" 2>/dev/null)
+    rm -f "$resp_body_file" 2>/dev/null
+    FB_RESP_HTTP="$http_code"
+    FB_RESP_CURL_RC="$curl_rc"
+    FB_RESP_HOST=""
+    FB_RESP_ERR="$last_err"
+    return 1
 }
 
 extract_track_snapshot() {
@@ -1561,46 +1623,41 @@ handle_touhoudb_check() {
                     }
                 ' "non-touhou" "$fb_contact" "$fb_msg" "$snap_json" 2>/dev/null)
 
-                local token_hdr=()
-                [[ -n "$THMR_STREAM_TOKEN" ]] && token_hdr=(-H "X-Stream-Token: ${THMR_STREAM_TOKEN}")
-
-                # 反馈请求固定走账号/主站域名 thmr.yunmoan.cn，且始终使用系统 DNS 自动解析
-                local resp
-                resp=$(curl -sS --connect-timeout 5 --max-time 10 -X POST "${ACCOUNT_API_BASE}/api/stations/${STATION_ID}/feedback" \
-                    -H "Content-Type: application/json" \
-                    "${token_hdr[@]}" \
-                    -d "$payload" 2>/dev/null)
-
-                local fb_result
-                fb_result=$(osascript -l JavaScript -e '
-                    function run(argv) {
-                        try {
-                            var d = JSON.parse(argv[0]);
-                            if (d.ok) {
-                                var count = d.feedbackCountForTrack || 1;
-                                var thresh = d.autoSkipThreshold || 5;
-                                var autoSkip = d.autoSkipRequested ? "1" : "0";
-                                return "OK\t" + (d.feedbackId || "") + "\t" + count + "\t" + thresh + "\t" + autoSkip;
-                            } else {
-                                return "ERR\t" + (d.error || "未知错误");
+                FB_RESP_BODY="" FB_RESP_HTTP="000" FB_RESP_CURL_RC=0 FB_RESP_HOST="" FB_RESP_ERR=""
+                if post_feedback_with_fallback "$payload"; then
+                    local fb_result
+                    fb_result=$(osascript -l JavaScript -e '
+                        function run(argv) {
+                            try {
+                                var d = JSON.parse(argv[0]);
+                                if (d.ok) {
+                                    var count = d.feedbackCountForTrack || 1;
+                                    var thresh = d.autoSkipThreshold || 5;
+                                    var autoSkip = d.autoSkipRequested ? "1" : "0";
+                                    return "OK\t" + (d.feedbackId || "") + "\t" + count + "\t" + thresh + "\t" + autoSkip;
+                                } else {
+                                    return "ERR\t" + (d.error || "未知错误");
+                                }
+                            } catch (e) {
+                                return "ERR\t解析响应失败";
                             }
-                        } catch (e) {
-                            return "ERR\t解析响应失败";
                         }
-                    }
-                ' "$resp" 2>/dev/null)
+                    ' "$FB_RESP_BODY" 2>/dev/null)
 
-                local res_status="" res_id="" res_count="" res_thresh="" res_skip=""
-                IFS=$'\t' read -r res_status res_id res_count res_thresh res_skip <<< "$fb_result"
+                    local res_status="" res_id="" res_count="" res_thresh="" res_skip=""
+                    IFS=$'\t' read -r res_status res_id res_count res_thresh res_skip <<< "$fb_result"
 
-                if [[ "$res_status" == "OK" ]]; then
-                    echo -e "\033[1;32m[反馈提交成功] 反馈编号: $res_id\033[0m"
-                    echo -e "当前曲目累计反馈数: \033[1;33m${res_count}/${res_thresh}\033[0m (达到 ${res_thresh} 条时服务端将自动切歌)"
-                    if [[ "$res_skip" == "1" ]]; then
-                        echo -e "\033[1;36m[提示] 该曲目累计反馈已触发阈值，服务端将自动跳过此曲！\033[0m"
+                    if [[ "$res_status" == "OK" ]]; then
+                        echo -e "\033[1;32m[反馈提交成功]\033[0m (节点: \033[1;36m${FB_RESP_HOST}\033[0m) 反馈编号: \033[1;32m${res_id}\033[0m"
+                        echo -e "当前曲目累计反馈数: \033[1;33m${res_count}/${res_thresh}\033[0m (达到 ${res_thresh} 条时服务端将自动切歌)"
+                        if [[ "$res_skip" == "1" ]]; then
+                            echo -e "\033[1;36m[提示] 该曲目累计反馈已触发阈值，服务端将自动跳过此曲！\033[0m"
+                        fi
+                    else
+                        echo -e "\033[1;31m[反馈提交失败] (HTTP=${FB_RESP_HTTP}, 节点: ${FB_RESP_HOST}) ${res_id:-$FB_RESP_BODY}\033[0m"
                     fi
                 else
-                    echo -e "\033[1;31m[反馈提交失败] ${res_id:-$resp}\033[0m"
+                    echo -e "\033[1;31m[反馈提交失败] ${FB_RESP_ERR}\033[0m"
                 fi
                 echo "--------------------------------------------------"
                 echo -e "正在返回主播放界面..."
