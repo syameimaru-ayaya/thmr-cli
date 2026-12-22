@@ -49,6 +49,8 @@ ACCOUNT_API_BASE="https://thmr.yunmoan.cn"
 API_CHANNELS_URL="${ACCOUNT_API_BASE}/api/channels"
 API_STATIONS_URL="${API_BASE}/api/stations"
 API_ANNOUNCEMENTS_URL="${ACCOUNT_API_BASE}/api/announcements"
+TOUHOUDB_API_BASE="https://touhoudb.com"
+TOUHOUDB_UA="thmr-cli-macos/1.0 (https://github.com/syameimaru-ayaya/thmr-cli)"
 PLAYER_VERSION="1.2.2"
 CACHE_DIR="$HOME/.cache/thmr-cli"
 SWIFT_BIN="$CACHE_DIR/thmr-player-macos-v${PLAYER_VERSION}"
@@ -61,6 +63,7 @@ STATUS_SCRIPT=$(mktemp /tmp/thmr_parser.XXXXXX)
 CHANNELS_RAW=$(mktemp /tmp/thmr_channels.XXXXXX)
 STATIONS_RAW=$(mktemp /tmp/thmr_stations.XXXXXX)
 ANNOUNCEMENTS_RAW=$(mktemp /tmp/thmr_announcements.XXXXXX)
+TOUHOUDB_RAW=$(mktemp /tmp/thmr_touhoudb.XXXXXX)
 THMR_STREAM_TOKEN="${THMR_STREAM_TOKEN:-}"
 THMR_VOLUME="${THMR_VOLUME:-30}"
 INIT_VOL=30
@@ -458,7 +461,7 @@ cleanup() {
 
     # 若未进入播放流程（如 --help 或参数验证退出），静默清理后退出
     if [[ -z "$PLAYER_PID" && -z "$CURL_PID" && ! -S "$CTRL_SOCK" ]]; then
-        rm -f "$CTRL_SOCK" "$FIFO_PATH" "$LOG_FILE" "$STATUS_FILE" "${STATUS_FILE}.tmp" "$STATUS_RAW" "${STATUS_RAW}.tmp" "$STATUS_SCRIPT" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" 2>/dev/null
+        rm -f "$CTRL_SOCK" "$FIFO_PATH" "$LOG_FILE" "$STATUS_FILE" "${STATUS_FILE}.tmp" "$STATUS_RAW" "${STATUS_RAW}.tmp" "$STATUS_SCRIPT" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" "$TOUHOUDB_RAW" 2>/dev/null
         tput cnorm 2>/dev/null
         exit "$rc"
     fi
@@ -490,7 +493,7 @@ cleanup() {
     exec 3>&- 2>/dev/null
 
     # 5. 彻底清理临时文件与套接字
-    rm -f "$CTRL_SOCK" "$FIFO_PATH" "$LOG_FILE" "$STATUS_FILE" "${STATUS_FILE}.tmp" "$STATUS_RAW" "${STATUS_RAW}.tmp" "$STATUS_SCRIPT" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" 2>/dev/null
+    rm -f "$CTRL_SOCK" "$FIFO_PATH" "$LOG_FILE" "$STATUS_FILE" "${STATUS_FILE}.tmp" "$STATUS_RAW" "${STATUS_RAW}.tmp" "$STATUS_SCRIPT" "$CHANNELS_RAW" "$STATIONS_RAW" "$ANNOUNCEMENTS_RAW" "$TOUHOUDB_RAW" 2>/dev/null
 
     # 6. 恢复终端光标
     tput cnorm 2>/dev/null
@@ -1075,7 +1078,7 @@ render_main_header() {
     echo "  [+] / [=] 增加音量    [-] / [_] 降低音量"
     echo "  [Space] / [p] 暂停/播放  [m] 静音切换"
     echo "  [h] 上一曲/历史查询    [f] / [r] 曲目反馈"
-    echo "  [q] 退出播放          [Ctrl+C] 强制退出"
+    echo "  [t] TouhouDB 查验      [q] 退出播放  [Ctrl+C] 强制退出"
     echo "=================================================="
     echo ""
     tput civis 2>/dev/null
@@ -1304,6 +1307,327 @@ handle_feedback() {
     echo -e "正在返回主播放界面..."
     sleep 2
     render_main_header
+}
+
+extract_track_snapshot() {
+    local raw_file="$1"
+    [[ -f "$raw_file" && -s "$raw_file" ]] || return 1
+    osascript -l JavaScript -e '
+        ObjC.import("Foundation");
+        function run(argv) {
+            try {
+                var data = $.NSData.dataWithContentsOfFile(argv[0]);
+                if (!data) return "";
+                var str = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+                var d = JSON.parse(ObjC.unwrap(str));
+                var c = d && d.current;
+                if (!c || typeof c !== "object") return "";
+                var clean = function(v) {
+                    return String(v === undefined || v === null ? "" : v).replace(/[\r\n\t\x1f]+/g, " ").trim();
+                };
+                var title = clean(c.title);
+                if (!title) return "";
+                var artist = clean(c.artist);
+                var dur = Math.floor(Number(c.durationSec) || 0);
+                var trackId = clean(c.trackId);
+                var keys = ["trackId", "title", "artist", "relativePath", "startedAtMs", "expectedEndMs", "positionSec", "durationSec"];
+                var snap = {};
+                for (var i = 0; i < keys.length; i++) {
+                    var k = keys[i];
+                    if (c[k] !== undefined && c[k] !== null && c[k] !== "") {
+                        snap[k] = c[k];
+                    }
+                }
+                return [artist, title, String(dur), trackId, JSON.stringify(snap)].join("\x1f");
+            } catch (e) {
+                return "";
+            }
+        }
+    ' "$raw_file" 2>/dev/null
+}
+
+parse_touhoudb_songs_json() {
+    local json_file="$1"
+    [[ -f "$json_file" && -s "$json_file" ]] || return 1
+    osascript -l JavaScript -e '
+        ObjC.import("Foundation");
+        function run(argv) {
+            try {
+                var data = $.NSData.dataWithContentsOfFile(argv[0]);
+                if (!data) return "";
+                var str = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+                var d = JSON.parse(ObjC.unwrap(str));
+                var clean = function(v) {
+                    return String(v === undefined || v === null ? "" : v).replace(/[\r\n\t\x1f]+/g, " ").trim();
+                };
+                var items = Array.isArray(d && d.items) ? d.items : [];
+                var shown = items.length;
+                var total = Math.floor(Number(d && d.totalCount) || 0);
+                if (total < shown) total = shown;
+                var lines = [["META", String(total), String(shown)].join("\x1f")];
+                for (var i = 0; i < items.length; i++) {
+                    var it = items[i];
+                    if (!it || typeof it !== "object") continue;
+                    var len = Math.floor(Number(it.lengthSeconds) || 0);
+                    lines.push([
+                        "ITEM",
+                        clean(it.id),
+                        clean(it.name || it.defaultName || "未知曲目"),
+                        clean(it.artistString || "未知作者"),
+                        clean(it.songType || "Unspecified"),
+                        String(len)
+                    ].join("\x1f"));
+                }
+                return lines.join("\n");
+            } catch (e) {
+                return "";
+            }
+        }
+    ' "$json_file" 2>/dev/null
+}
+
+query_touhoudb_songs() {
+    local q="$1"
+    local out_file="$2"
+    # TouhouDB 查询固定走系统 DNS 与自定义 User-Agent，不套用 IP 协议覆盖
+    curl -f -sS --connect-timeout 5 --max-time 12 -A "$TOUHOUDB_UA" -G \
+        --data-urlencode "query=${q}" \
+        --data-urlencode "nameMatchMode=Auto" \
+        --data-urlencode "maxResults=8" \
+        --data-urlencode "getTotalCount=true" \
+        --data-urlencode "sort=FavoritedTimes" \
+        --data-urlencode "fields=Artists" \
+        "${TOUHOUDB_API_BASE}/api/songs" -o "$out_file" 2>/dev/null
+}
+
+handle_touhoudb_check() {
+    tput cnorm 2>/dev/null
+
+    local snap_artist="" snap_title="" snap_dur=0 snap_id="" snap_json=""
+    local snap_line=""
+    snap_line=$(extract_track_snapshot "$STATUS_RAW" 2>/dev/null || true)
+    if [[ -n "$snap_line" ]]; then
+        IFS=$'\x1f' read -r snap_artist snap_title snap_dur snap_id snap_json <<< "$snap_line"
+    fi
+    if [[ -z "$snap_title" && -f "$STATUS_FILE" && -s "$STATUS_FILE" ]]; then
+        IFS=$'\t' read -r snap_artist snap_title _ snap_dur _ _ _ < "$STATUS_FILE"
+    fi
+    if [[ -z "$snap_title" || "$snap_title" == "未知曲目" ]]; then
+        clear
+        echo "=================================================="
+        echo "       THMR 东方音乐电台 - TouhouDB 曲目查验        "
+        echo "=================================================="
+        echo -e "\033[1;33m[提示] 当前暂无可查验的曲目信息，请稍后再试。\033[0m"
+        sleep 2
+        render_main_header
+        return 0
+    fi
+    [[ ! "$snap_dur" =~ ^[0-9]+$ ]] && snap_dur=0
+
+    local snap_dur_str="未知"
+    [[ "$snap_dur" -gt 0 ]] && snap_dur_str=$(format_time "$snap_dur")
+    local search_query="$snap_title"
+
+    while true; do
+        clear
+        echo "=================================================="
+        echo "       THMR 东方音乐电台 - TouhouDB 曲目查验        "
+        echo "=================================================="
+        echo -e "锁定曲目: \033[1;35m${snap_artist:-未知艺术家} - ${snap_title}\033[0m \033[36m[时长: ${snap_dur_str}]\033[0m"
+        [[ -n "$snap_id" ]] && echo -e "曲目编号: \033[0;37m${snap_id} (查验期间即使切歌，反馈仍指向此曲)\033[0m"
+        echo "--------------------------------------------------"
+        echo -e "\033[1;34m正在查询 TouhouDB: ${search_query} ...\033[0m"
+
+        local query_ok=0 total_count=0 shown_count=0
+        if query_touhoudb_songs "$search_query" "$TOUHOUDB_RAW"; then
+            local parsed_tdb=""
+            parsed_tdb=$(parse_touhoudb_songs_json "$TOUHOUDB_RAW" 2>/dev/null || true)
+            if [[ -n "$parsed_tdb" ]]; then
+                query_ok=1
+                local idx=0
+                while IFS=$'\x1f' read -r row_type f1 f2 f3 f4 f5; do
+                    if [[ "$row_type" == "META" ]]; then
+                        total_count="${f1:-0}"
+                        shown_count="${f2:-0}"
+                        [[ ! "$total_count" =~ ^[0-9]+$ ]] && total_count=0
+                        [[ ! "$shown_count" =~ ^[0-9]+$ ]] && shown_count=0
+                        if [[ "$total_count" -eq 0 ]]; then
+                            echo -e "\033[1;33m未在 TouhouDB 检索到匹配条目 (total=0)。\033[0m"
+                            echo -e "\033[0;37m提示: 极冷门或新发售同人曲可能尚未收录，请结合听感人工判断。\033[0m"
+                        else
+                            echo -e "\033[1;32m共匹配 ${total_count} 条\033[0m (按收藏数展示前 ${shown_count} 条):"
+                        fi
+                    elif [[ "$row_type" == "ITEM" ]]; then
+                        idx=$((idx + 1))
+                        local item_id="$f1" item_name="$f2" item_artist="$f3" item_type="$f4" item_dur="${f5:-0}"
+                        [[ ! "$item_dur" =~ ^[0-9]+$ ]] && item_dur=0
+                        local item_dur_str="未知"
+                        [[ "$item_dur" -gt 0 ]] && item_dur_str=$(format_time "$item_dur")
+                        local dur_note=""
+                        if [[ "$snap_dur" -gt 0 && "$item_dur" -gt 0 ]]; then
+                            local diff=$((item_dur - snap_dur))
+                            local abs_diff=$diff
+                            [[ $abs_diff -lt 0 ]] && abs_diff=$((-abs_diff))
+                            if [[ $abs_diff -le 3 ]]; then
+                                dur_note=" \033[1;32m(时长一致)\033[0m"
+                            elif [[ $diff -gt 0 ]]; then
+                                dur_note=" \033[0;33m(差 +${diff}s)\033[0m"
+                            else
+                                dur_note=" \033[0;33m(差 ${diff}s)\033[0m"
+                            fi
+                        fi
+                        echo -e "  \033[1;36m${idx})\033[0m ${item_name} \033[0;37m[${item_type}]\033[0m \033[36m${item_dur_str}\033[0m${dur_note}"
+                        echo -e "     作者: ${item_artist} | https://touhoudb.com/S/${item_id}"
+                    fi
+                done <<< "$parsed_tdb"
+            else
+                echo -e "\033[1;31m[解析失败] TouhouDB 返回内容异常，请重试。\033[0m"
+            fi
+        else
+            echo -e "\033[1;31m[查询失败] 无法连接 TouhouDB 或请求超时 (Cloudflare 网络波动)。\033[0m"
+        fi
+
+        echo "--------------------------------------------------"
+        echo "  1) 判定为非东方歌曲，一键提交反馈 (non-touhou)"
+        echo "  2) 自定义关键词重新查询 (如去掉括号/副标题/改搜译名)"
+        if [[ -n "$snap_artist" && "$snap_artist" != "未知艺术家" ]]; then
+            echo "  3) 用「作者 + 歌名」重新查询"
+        fi
+        echo "  0) 返回播放界面 (认为是东方曲目或暂不提交)"
+        echo "--------------------------------------------------"
+
+        local action_choice=""
+        read_prompt "请选择操作 [0-3, 默认 0]: " action_choice 0
+        [[ -z "$action_choice" ]] && action_choice=0
+
+        case "$action_choice" in
+            1)
+                local default_contact="User"
+                if [[ -f "$CONTACT_CACHE_FILE" ]]; then
+                    default_contact=$(cat "$CONTACT_CACHE_FILE" 2>/dev/null)
+                    [[ -z "$default_contact" ]] && default_contact="User"
+                fi
+                local auto_msg=""
+                if [[ "$query_ok" -eq 1 && "$total_count" -eq 0 ]]; then
+                    auto_msg="TouhouDB 未检索到匹配条目 (查询词: ${search_query})"
+                elif [[ "$query_ok" -eq 1 ]]; then
+                    auto_msg="TouhouDB 查验未发现相关东方曲目 (查询词: ${search_query}, 匹配 ${total_count} 条)"
+                else
+                    auto_msg="人工反馈非东方歌曲 (TouhouDB 查验时网络失败, 查询词: ${search_query})"
+                fi
+                auto_msg="${auto_msg:0:1000}"
+
+                local fb_contact="$default_contact"
+                local fb_msg="$auto_msg"
+                echo "--------------------------------------------------"
+                echo -e "准备提交: \033[1;33mnon-touhou\033[0m | 联系人: \033[1;32m${fb_contact}\033[0m"
+                echo -e "自动说明: \033[0;37m${fb_msg}\033[0m"
+                local confirm_choice=""
+                read_prompt "直接回车立即提交 | 输入 e 修改 | 输入 c 取消: " confirm_choice ""
+                if [[ "$confirm_choice" == "c" || "$confirm_choice" == "C" || "$confirm_choice" == "0" || "$confirm_choice" == "q" || "$confirm_choice" == "Q" ]]; then
+                    echo -e "\033[1;33m已取消提交。\033[0m"
+                    sleep 1
+                    continue
+                elif [[ "$confirm_choice" == "e" || "$confirm_choice" == "E" ]]; then
+                    local new_contact="" new_msg=""
+                    read_prompt "请输入联系方式 (留空默认 [$default_contact]): " new_contact "$default_contact"
+                    [[ -n "$new_contact" ]] && fb_contact="$new_contact"
+                    read_prompt "请输入补充说明 (留空使用自动说明): " new_msg ""
+                    [[ -n "$new_msg" ]] && fb_msg="$new_msg"
+                fi
+                fb_contact="${fb_contact:0:200}"
+                fb_msg="${fb_msg:0:1000}"
+
+                mkdir -p "$CACHE_DIR"
+                echo "$fb_contact" > "$CONTACT_CACHE_FILE"
+
+                echo -e "\033[1;34m正在提交反馈到服务端...\033[0m"
+                local payload
+                payload=$(osascript -l JavaScript -e '
+                    function run(argv) {
+                        var body = {
+                            type: argv[0],
+                            contact: argv[1],
+                            message: argv[2],
+                            pageUrl: "thmr-cli-macos"
+                        };
+                        if (argv[3]) {
+                            try {
+                                var tr = JSON.parse(argv[3]);
+                                if (tr && typeof tr === "object") body.track = tr;
+                            } catch (e) {}
+                        }
+                        return JSON.stringify(body);
+                    }
+                ' "non-touhou" "$fb_contact" "$fb_msg" "$snap_json" 2>/dev/null)
+
+                local token_hdr=()
+                [[ -n "$THMR_STREAM_TOKEN" ]] && token_hdr=(-H "X-Stream-Token: ${THMR_STREAM_TOKEN}")
+
+                # 反馈请求固定走账号/主站域名 thmr.yunmoan.cn，且始终使用系统 DNS 自动解析
+                local resp
+                resp=$(curl -sS --connect-timeout 5 --max-time 10 -X POST "${ACCOUNT_API_BASE}/api/stations/${STATION_ID}/feedback" \
+                    -H "Content-Type: application/json" \
+                    "${token_hdr[@]}" \
+                    -d "$payload" 2>/dev/null)
+
+                local fb_result
+                fb_result=$(osascript -l JavaScript -e '
+                    function run(argv) {
+                        try {
+                            var d = JSON.parse(argv[0]);
+                            if (d.ok) {
+                                var count = d.feedbackCountForTrack || 1;
+                                var thresh = d.autoSkipThreshold || 5;
+                                var autoSkip = d.autoSkipRequested ? "1" : "0";
+                                return "OK\t" + (d.feedbackId || "") + "\t" + count + "\t" + thresh + "\t" + autoSkip;
+                            } else {
+                                return "ERR\t" + (d.error || "未知错误");
+                            }
+                        } catch (e) {
+                            return "ERR\t解析响应失败";
+                        }
+                    }
+                ' "$resp" 2>/dev/null)
+
+                local res_status="" res_id="" res_count="" res_thresh="" res_skip=""
+                IFS=$'\t' read -r res_status res_id res_count res_thresh res_skip <<< "$fb_result"
+
+                if [[ "$res_status" == "OK" ]]; then
+                    echo -e "\033[1;32m[反馈提交成功] 反馈编号: $res_id\033[0m"
+                    echo -e "当前曲目累计反馈数: \033[1;33m${res_count}/${res_thresh}\033[0m (达到 ${res_thresh} 条时服务端将自动切歌)"
+                    if [[ "$res_skip" == "1" ]]; then
+                        echo -e "\033[1;36m[提示] 该曲目累计反馈已触发阈值，服务端将自动跳过此曲！\033[0m"
+                    fi
+                else
+                    echo -e "\033[1;31m[反馈提交失败] ${res_id:-$resp}\033[0m"
+                fi
+                echo "--------------------------------------------------"
+                echo -e "正在返回主播放界面..."
+                sleep 2
+                render_main_header
+                return 0
+                ;;
+            2)
+                local custom_q=""
+                read_prompt "请输入新查询关键词 (留空保持不变): " custom_q ""
+                [[ -n "$custom_q" ]] && search_query="$custom_q"
+                ;;
+            3)
+                if [[ -n "$snap_artist" && "$snap_artist" != "未知艺术家" ]]; then
+                    search_query="${snap_artist} ${snap_title}"
+                fi
+                ;;
+            0|q|Q)
+                render_main_header
+                return 0
+                ;;
+            *)
+                echo -e "\033[1;31m输入无效，请重试。\033[0m"
+                sleep 1
+                ;;
+        esac
+    done
 }
 
 PREV_TRACK=""
@@ -1586,6 +1910,9 @@ while true; do
                 ;;
             f|F|r|R)
                 handle_feedback
+                ;;
+            t|T)
+                handle_touhoudb_check
                 ;;
             q|Q)
                 echo -e "\n\033[1;33m用户请求退出...\033[0m"
